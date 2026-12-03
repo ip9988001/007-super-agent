@@ -1,0 +1,11 @@
+#!/bin/sh
+# Chrome launcher for agent-driven browser checks, run as root.
+# Adds --no-sandbox (Chrome refuses to run as root without it) and forwards
+# every argument untouched. Used as CHROME_PATH for taste-skill
+# (consistency.mjs, raw CDP) and Hallmark (sloplint-render.mjs, puppeteer).
+# Unlike chrome-nosandbox (which hardcodes --headless=new --timeout=60000
+# for --dump-dom), this adds NO headless/timeout flags of its own, so
+# puppeteer/CDP callers keep full control of the launch flags.
+CHROME=$(find "$HOME/.cache/ms-playwright" -name chrome -path "*chrome-linux*/chrome" 2>/dev/null | head -1)
+[ -z "$CHROME" ] && { echo "chrome-with-nosandbox: no chromium found under ~/.cache/ms-playwright" >&2; exit 127; }
+exec "$CHROME" --no-sandbox --disable-dev-shm-usage "$@"

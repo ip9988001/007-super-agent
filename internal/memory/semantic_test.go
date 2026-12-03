@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 // stubEmbeder 按文本返回固定向量：含 "甲" 的返回 [1,0,0,0]，含 "乙" 返回 [0,1,0,0]，
@@ -118,13 +117,6 @@ func TestSemanticRebuildIncremental(t *testing.T) {
 		[]byte("# 甲页\nSummary: 甲的摘要改过了\n\n甲的新正文。\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// 显式拨 mtime：本机文件 mtime 约 4ms 一跳（实测），无间隔连续写
-	// 可能落在同一刻度里、改动被误判为未改；WAL + synchronous=NORMAL
-	// 后重建变快更容易撞上。测试只验证“改动被检出”，mtime 由测试保证。
-	mtime := time.Now().Add(10 * time.Second)
-	if err := os.Chtimes(filepath.Join(memRoot, "wiki", "concepts", "甲页.md"), mtime, mtime); err != nil {
-		t.Fatal(err)
-	}
 	n, err = s.Rebuild(memRoot)
 	if err != nil {
 		t.Fatalf("Rebuild: %v", err)
@@ -144,8 +136,9 @@ func TestSemanticRebuildIncremental(t *testing.T) {
 	}
 }
 
-// Search 失败降级：embed 出错时回空、不报错（Recall 只用词法）。
-func TestSemanticSearchDegrades(t *testing.T) {
+// Search embed 失败返回错误（G4-10 补修）：错误由 Recall 的降级分支接住，
+// Search 自身不再回空吞掉错误，否则降级分支在真实服务上永远走不到。
+func TestSemanticSearchEmbedFailureReturnsError(t *testing.T) {
 	s := newTestSemantic(t)
 	memRoot := writeTestMemory(t)
 	if _, err := s.Rebuild(memRoot); err != nil {
@@ -155,8 +148,11 @@ func TestSemanticSearchDegrades(t *testing.T) {
 		return nil, errTestEmbed
 	}
 	res, err := s.Search("甲是什么")
-	if err != nil {
-		t.Fatalf("embed 失败时 Search 应回空不报错，got err %v", err)
+	if err == nil {
+		t.Fatalf("embed 失败时 Search 应返回错误，got nil, res %+v", res)
+	}
+	if !strings.Contains(err.Error(), "semantic search embed") {
+		t.Fatalf("错误应带 semantic search embed 前缀，got %v", err)
 	}
 	if len(res) != 0 {
 		t.Fatalf("embed 失败时应回 0 条，got %+v", res)

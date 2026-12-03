@@ -1,5 +1,5 @@
 // Package forge 是第 23 步锻造核心（V1，复用优先）：缺口检测 → 复用优先
-// 检索 → 评估分流（采用/包装 vs 自造）→ 蓝图 → 监工两道门 →
+// 检索 → 评估分流（采用/包装 vs 自造）→ 蓝图 →
 // staging 试造 → 注册（风险分级门禁）→ 试用期（熔断 + 修复复活）。
 //
 // 不做（第二段/第三段的事）：学习回路（第 24 步）、动机评分与白天
@@ -220,12 +220,8 @@ const (
 	EvSearchDeferredRateLimit = "search_deferred_rate_limit"
 	EvRateLimited             = "rate_limited"
 	EvBlueprintWritten        = "blueprint_written"
-	EvAdvisorBlueprintHalt    = "advisor_blueprint_halt"
-	EvAdvisorBlueprintPass    = "advisor_blueprint_pass"
 	EvTestPass                = "test_pass"
 	EvTestFail                = "test_fail"
-	EvAdvisorTestHalt         = "advisor_test_halt"
-	EvAdvisorTestPass         = "advisor_test_pass"
 	EvRegistered              = "registered"
 	EvQuarantined             = "quarantined"
 	EvRevived                 = "revived"

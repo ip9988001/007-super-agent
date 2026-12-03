@@ -67,37 +67,30 @@ func copyFile(src, dst string) error {
 	return err
 }
 
-// 1. 加载 94 条（84 + 2026-11-19 三个设计 skill：hallmark / taste-skill / hyperframes-skill；
-// 再 + 2026-11-23 改革同步的两个锻造工具：mailbox-provisioner / seo-site-audit，默认隐藏；
-// 再 + 2026-11-23 第 4 阶段 dispatch-guard；再 + 2026-11-26 从 live 同步的 4 个 forge 工具）。
-func TestLoad94Entries(t *testing.T) {
+// 1. 加载 86 条（v1.7，2026-11-18 最新注册数）。2026-11-19 提到的三个设计
+// skill（hallmark / taste-skill / hyperframes-skill）当时只写进了测试注释，
+// 从未注册进 registry.json（hyperframes 的 skill 定义存在但未注册为工具，
+// hallmark 与 taste-skill 连定义都没有），故期望值按实际注册数 86 计；
+// 三者正式注册后再把期望值改到 89。2026-11-23 补注册两份孤儿 L3 记忆文档
+// （cap-memory-l1-watcher、cap-memory-refine-daily，均为已退役 Python 实现，
+// 记为 doc、available=false），总条数 84→86，memory 14→16。
+func TestLoad86Entries(t *testing.T) {
 	rg, err := Load(fixture(t))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if got := rg.Count(); got != 94 {
-		t.Fatalf("Count = %d, want 94", got)
+	if got := rg.Count(); got != 86 {
+		t.Fatalf("Count = %d, want 86", got)
 	}
 	if got := len(Categories()); got != 9 {
 		t.Fatalf("Categories = %d, want 9", got)
 	}
-	want := map[string]int{"fetch": 13, "code": 8, "seo": 8, "design": 11, "security": 5, "runtime": 7, "media": 6, "ops": 22, "memory": 14}
+	// 各类条数之和 86；design 为 8（不是 11），因 2026-11-19 提到的三个设计
+	// skill 未注册（见上），注册后 design 改回 11、总条数改到 89。
+	want := map[string]int{"fetch": 13, "code": 8, "seo": 7, "design": 8, "security": 5, "runtime": 7, "media": 6, "ops": 16, "memory": 16}
 	for cat, n := range want {
 		if got := len(rg.EntriesByCategory(cat)); got != n {
 			t.Errorf("category %s = %d entries, want %d", cat, got, n)
-		}
-	}
-	// 两个锻造工具默认隐藏（第 16 项）：在册、不可派单。
-	for _, id := range []string{"forge-cloudflare-email-mailbox-provisioner", "forge-seo-site-audit"} {
-		e, ok := rg.Entry(id)
-		if !ok {
-			t.Fatalf("锻造工具 %s 不在册", id)
-		}
-		if !e.Hidden {
-			t.Errorf("锻造工具 %s 应默认隐藏", id)
-		}
-		if rg.Callable(id) {
-			t.Errorf("锻造工具 %s 默认隐藏时不应可派单", id)
 		}
 	}
 }
@@ -402,10 +395,8 @@ func TestProbeEntryByCallType(t *testing.T) {
 }
 
 // TestL2OpsSingleFile 是 v1.7 重新分类后的 ops：34 条拆走 18 条
-// （security 5、runtime 7、media 6）后剩 16 条；2026-11-23 第 4 阶段
-// +dispatch-guard 后剩 17 条；2026-11-26 从 live 同步 +4 forge 工具后
-// 剩 21 条，一份 ops.md 放得下（3 行头 + 21 条 = 24 行），不再拆
-// ops-2.md；新三类各有单份 L2。
+// （security 5、runtime 7、media 6）后剩 16 条，一份 ops.md 放得下
+// （3 行头 + 16 条 = 19 行），不再拆 ops-2.md；新三类各有单份 L2。
 func TestL2OpsSingleFile(t *testing.T) {
 	rg, err := Load(fixture(t))
 	if err != nil {
@@ -426,8 +417,8 @@ func TestL2OpsSingleFile(t *testing.T) {
 			t.Fatalf("L2(ops) should not contain moved tool %q", gone)
 		}
 	}
-	if n := countLines(l2); n != 24 {
-		t.Fatalf("L2(ops) lines = %d, want 24 (3+21)", n)
+	if n := countLines(l2); n != 19 {
+		t.Fatalf("L2(ops) lines = %d, want 19 (3+16)", n)
 	}
 	// 新三类各有单份 L2，且包含各自的工具。
 	for cat, tool := range map[string]string{"security": "cap-ops-bandit", "runtime": "cap-ops-python", "media": "cap-ops-ffmpeg"} {
@@ -647,8 +638,8 @@ func TestSnapshotRestoreRollback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if rg.Count() != 94 {
-		t.Fatalf("fixture 应为 94 条，得到 %d", rg.Count())
+	if rg.Count() != 86 {
+		t.Fatalf("fixture 应为 86 条，得到 %d", rg.Count())
 	}
 	snap := filepath.Join(t.TempDir(), "before.json")
 	if err := rg.Snapshot(snap); err != nil {
@@ -663,29 +654,211 @@ func TestSnapshotRestoreRollback(t *testing.T) {
 	if err := rg.AddEntry(forged); err != nil {
 		t.Fatalf("AddEntry: %v", err)
 	}
-	if rg.Count() != 95 {
-		t.Fatalf("加后应为 95 条，得到 %d", rg.Count())
+	if rg.Count() != 87 {
+		t.Fatalf("加后应为 87 条，得到 %d", rg.Count())
 	}
 	n, err := rg.RestoreSnapshot(snap)
 	if err != nil {
 		t.Fatalf("RestoreSnapshot: %v", err)
 	}
-	if n != 94 || rg.Count() != 94 {
-		t.Fatalf("回滚后应为 94 条，得到 restored=%d count=%d", n, rg.Count())
+	if n != 86 || rg.Count() != 86 {
+		t.Fatalf("回滚后应为 86 条，得到 restored=%d count=%d", n, rg.Count())
 	}
 	if _, ok := rg.Entry("forge-snapshot-test"); ok {
 		t.Fatalf("回滚后锻造工具仍在注册表里")
 	}
-	// 磁盘上的 registry.json 也回到了 94 条。
+	// 磁盘上的 registry.json 也回到了 86 条。
 	rg2, err := Load(dir)
 	if err != nil {
 		t.Fatalf("回滚后重载: %v", err)
 	}
-	if rg2.Count() != 94 {
-		t.Fatalf("磁盘 registry.json 回滚后应为 94 条，得到 %d", rg2.Count())
+	if rg2.Count() != 86 {
+		t.Fatalf("磁盘 registry.json 回滚后应为 86 条，得到 %d", rg2.Count())
 	}
 	// 锻造工具的 L3 文件也被清掉（否则下次 Load 会报孤儿 L3）。
 	if _, err := os.Stat(filepath.Join(dir, "index", "L3", "forge-snapshot-test.md")); !os.IsNotExist(err) {
 		t.Fatalf("回滚后锻造工具的 L3 文件应被删除")
+	}
+}
+
+// G4-22 号 A：执行失败后摘 verified——MarkUnverified 只改内存：
+// StatusTriad.Verified 置 false、清 verifiedOverride，
+// NeedsProbe 重新变真；不存在的工具直接返回，不 panic。
+func TestMarkUnverified(t *testing.T) {
+	dir := fixture(t)
+	rg, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool := "cap-fetch-curl-jq" // cli、available、verified=true
+	e, ok := rg.Entry(tool)
+	if !ok || !e.StatusTriad.Verified {
+		t.Fatalf("fixture 里 %s 应为 verified=true", tool)
+	}
+	if rg.NeedsProbe(tool) {
+		t.Fatal("NeedsProbe(verified 工具) 应为 false")
+	}
+	// 先标一个本进程内已验证（模拟启动探针通过），再摘——两处都要清。
+	rg.MarkVerified(tool)
+	rg.MarkUnverified(tool)
+	if e2, _ := rg.Entry(tool); e2.StatusTriad.Verified {
+		t.Fatal("MarkUnverified 后 StatusTriad.Verified 应为 false")
+	}
+	if !rg.NeedsProbe(tool) {
+		t.Fatal("MarkUnverified 后 NeedsProbe 应变回 true")
+	}
+	// registry.json 磁盘文件本身未被改动（只改内存，不写盘）。
+	raw, err := os.ReadFile(filepath.Join(dir, "registry", "registry.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"tool_id": "cap-fetch-curl-jq"`) {
+		t.Fatal("磁盘 registry.json 里找不到该条目")
+	}
+	rg2, err := Load(dir)
+	if err != nil {
+		t.Fatalf("重载磁盘 registry.json: %v", err)
+	}
+	if e3, _ := rg2.Entry(tool); !e3.StatusTriad.Verified {
+		t.Fatal("磁盘重载后该条仍应为 verified=true（MarkUnverified 不写盘）")
+	}
+	rg.MarkUnverified("cap-no-such-tool") // 不存在的工具：不 panic
+}
+
+// rewriteMiniRegistry 把数据目录里的 registry.json 按改动函数重写一遍
+// （35 号 Reload 测试用：改 available、改 version、造非法文件）。
+func rewriteMiniRegistry(t *testing.T, dir string, mutate func(f *registryFile)) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(dir, "registry", "registry.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f registryFile
+	if err := json.Unmarshal(raw, &f); err != nil {
+		t.Fatal(err)
+	}
+	mutate(&f)
+	raw, err = json.Marshal(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "registry", "registry.json"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func setAvailable(f *registryFile, toolID string, avail bool) {
+	for i := range f.Entries {
+		if f.Entries[i].ToolID == toolID {
+			f.Entries[i].Available = avail
+		}
+	}
+}
+
+// TestReloadValidAndInvalid 是 35 号：有效重载（改 available 后 Reload，
+// 清单里该条消失；再改回来）；非法文件（缺必填字段 / 文件丢失）Reload
+// 拒绝、原表不动。
+func TestReloadValidAndInvalid(t *testing.T) {
+	dir := writeMiniRegistry(t, []miniEntry{
+		{id: "cap-test-good", ep: "echo", ct: "cli", avail: true},
+		{id: "cap-test-bad", ep: "no-such-cmd-xyz-123", ct: "cli", avail: true},
+	})
+	rg, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	// 1. 有效重载：good 改 available=false，Reload 后清单里该条消失。
+	rewriteMiniRegistry(t, dir, func(f *registryFile) { setAvailable(f, "cap-test-good", false) })
+	if err := rg.Reload(); err != nil {
+		t.Fatalf("Reload valid: %v", err)
+	}
+	if got, _ := rg.Entry("cap-test-good"); got.Available {
+		t.Fatal("after Reload, cap-test-good still available, want false")
+	}
+	if got := rg.Count(); got != 2 {
+		t.Fatalf("Count after Reload = %d, want 2", got)
+	}
+	// EntriesByCategory 不按 available 过滤（返回整类），清单口径用 Callable。
+	if rg.Callable("cap-test-good") {
+		t.Fatal("after Reload, cap-test-good still Callable, want false")
+	}
+	// 2. 再改回来：Reload 后该条恢复。
+	rewriteMiniRegistry(t, dir, func(f *registryFile) { setAvailable(f, "cap-test-good", true) })
+	if err := rg.Reload(); err != nil {
+		t.Fatalf("Reload restore: %v", err)
+	}
+	if got, _ := rg.Entry("cap-test-good"); !got.Available {
+		t.Fatal("after restore Reload, cap-test-good available = false, want true")
+	}
+	if !rg.Callable("cap-test-good") {
+		t.Fatal("after restore Reload, cap-test-good not Callable, want true")
+	}
+	// 3. 非法文件：缺必填字段（one_liner 为空），Reload 拒绝、原表不动。
+	rewriteMiniRegistry(t, dir, func(f *registryFile) { f.Entries[0].OneLiner = "" })
+	if err := rg.Reload(); err == nil {
+		t.Fatal("Reload invalid file: want error, got nil")
+	}
+	if got, _ := rg.Entry("cap-test-good"); !got.Available {
+		t.Fatal("after rejected Reload, cap-test-good changed, want unchanged")
+	}
+	if got := rg.Count(); got != 2 {
+		t.Fatalf("Count after rejected Reload = %d, want 2", got)
+	}
+	// 4. 文件丢失：Reload 拒绝、原表不动。
+	if err := os.Remove(filepath.Join(dir, "registry", "registry.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := rg.Reload(); err == nil {
+		t.Fatal("Reload missing file: want error, got nil")
+	}
+	if got := rg.Count(); got != 2 {
+		t.Fatalf("Count after missing-file Reload = %d, want 2", got)
+	}
+}
+
+// TestReloadKeepsRuntimeOverrides 是 35 号：verifiedOverride /
+// probeFailed / entryPointOverride 三张运行中积累的表在重载后原样保留，
+// 而 version 等数据表正常换成新文件的值。
+func TestReloadKeepsRuntimeOverrides(t *testing.T) {
+	dir := writeMiniRegistry(t, []miniEntry{
+		{id: "cap-test-good", ep: "echo", ct: "cli", avail: true},
+		{id: "cap-test-bad", ep: "no-such-cmd-xyz-123", ct: "cli", avail: true},
+	})
+	rg, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	// 攒三张运行态表：探针失败、已验证标记、入口覆盖层。
+	if err := rg.Probe("cap-test-bad"); err == nil {
+		t.Fatal("Probe(bad): want error, got nil")
+	}
+	rg.MarkVerified("cap-test-good")
+	if err := rg.ApplyEntryPointFix("cap-test-good", "echo"); err != nil {
+		t.Fatalf("ApplyEntryPointFix: %v", err)
+	}
+	// 有效重载：改 version + 一条 available。
+	rewriteMiniRegistry(t, dir, func(f *registryFile) {
+		f.Version = "test2"
+		setAvailable(f, "cap-test-bad", false)
+	})
+	if err := rg.Reload(); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	// 数据表换了：version 是新的，bad 已不可用。
+	if rg.version != "test2" {
+		t.Fatalf("version after Reload = %q, want %q", rg.version, "test2")
+	}
+	if got, _ := rg.Entry("cap-test-bad"); got.Available {
+		t.Fatal("after Reload, cap-test-bad still available, want false")
+	}
+	// 三张运行态表原样保留。
+	if !rg.ProbeFailed("cap-test-bad") {
+		t.Fatal("after Reload, probeFailed lost for cap-test-bad")
+	}
+	if rg.NeedsProbe("cap-test-good") {
+		t.Fatal("after Reload, verifiedOverride lost for cap-test-good")
+	}
+	if ov := rg.EntryPointOverrides(); ov["cap-test-good"] != "echo" {
+		t.Fatalf("after Reload, entryPointOverride = %v, want cap-test-good=echo", ov)
 	}
 }

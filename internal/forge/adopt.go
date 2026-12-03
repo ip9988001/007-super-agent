@@ -3,7 +3,6 @@ package forge
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -91,7 +90,7 @@ func rawBranches(cand *retrieval.CandidateEval) []string {
 }
 
 // adoptOrWrap 采用/包装分支：装进 staging → 静态检查 → 离线/正常试跑
-// → 测试 → 监工审测试结果 → 注册（与自造分支同一套门禁，§7 不简化）。
+// → 测试 → 注册（与自造分支同一套门禁，§7 不简化）。
 // 装不上 / 静态检查命中 / 许可不符 → 转自造（红线 R5 无法验证）。
 func (p *Pipeline) adoptOrWrap(ctx context.Context, taskID string, gap Gap, tr *retrieval.Trace, decision *TriageDecision) error {
 	var cand *retrieval.CandidateEval
@@ -191,7 +190,7 @@ func (p *Pipeline) adoptOrWrap(ctx context.Context, taskID string, gap Gap, tr *
 		_ = p.Store.UpdateGapStatus(gap.GapID, "pending")
 		return err
 	}
-	resultMD, verdicts, err := p.runTests(ctx, taskID, gap, stageDir, plan.Entry, tests, plan.OfflineCapable)
+	resultMD, _, err := p.runTests(ctx, taskID, gap, stageDir, plan.Entry, tests, plan.OfflineCapable)
 	_ = os.WriteFile(filepath.Join(stageDir, "test-result.md"), []byte(resultMD), 0o600)
 	if err != nil {
 		// 采用分支的测试失败不修上游代码：直接转自造。
@@ -203,33 +202,6 @@ func (p *Pipeline) adoptOrWrap(ctx context.Context, taskID string, gap Gap, tr *
 		return p.selfBuild(ctx, taskID, gap, tr, decision)
 	}
 	_ = os.WriteFile(filepath.Join(stageDir, "test-result.md"), []byte(resultMD), 0o600)
-	// 监工审测试结果（固定第 1 检查项 + ≤2 轮打回重做；留痕前置）。
-	// 送审体用紧凑版 testReviewBody（见 pipeline.go 注释：全文送审
-	// 会被监工证据截断，只剩第 1 条用例可见）。
-	adoptBasis := fmt.Sprintf("采用依据：候选 %s 覆盖%d%% 胶水%d行 许可%s；入口 %s。", decision.Candidate, decision.Coverage, decision.WrapperLines, decision.LicenseTier, plan.Entry)
-	err = p.advisorGate(ctx, taskID, "审测试结果（采用）"+gap.GapID, testReviewBody(tr, adoptBasis, verdicts), stageDir,
-		EvAdvisorTestHalt, EvAdvisorTestPass, gap.GapID, "",
-		func(note string) (string, error) {
-			t2, err := p.genTests(ctx, taskID, gap, plan.Entry, toolDesc, plan.Entry, entryContent, stageDir, replay)
-			if err != nil {
-				return "", err
-			}
-			md2, v2, err := p.runTests(ctx, taskID, gap, stageDir, plan.Entry, t2, plan.OfflineCapable)
-			// 失败的测试结果也落盘，否则排障无据。
-			_ = os.WriteFile(filepath.Join(stageDir, "test-result.md"), []byte(md2), 0o600)
-			if err != nil {
-				return "", err
-			}
-			return testReviewBody(tr, adoptBasis, v2), nil
-		})
-	if err != nil {
-		if errors.Is(err, errAdvisorRejected) {
-			_ = p.Store.UpdateGapStatus(gap.GapID, "rejected")
-			return nil
-		}
-		_ = p.Store.UpdateGapStatus(gap.GapID, "pending")
-		return err
-	}
 	// 注册（与自造同一套门禁）。private-cli-only 只是记录字段
 	//（2026-11-19 用户定：自迭代工具只进私密仓，许可证不阻断；
 	// 公开打包本来就不含锻造工具，注册表数据也不进公开库）。
@@ -328,7 +300,7 @@ func executorRunRequest(taskID, sessionID string, gap Gap, argv []string) execut
 	return executor.RunRequest{
 		TaskID: taskID, SessionID: sessionID,
 		ToolID: "forge-staging", Argv: argv,
-		Timeout: 120 * time.Second, Text: gap.TaskText, // 120s（安装走后台）
+		Timeout: 120 * time.Second, // 120s（安装走后台）
 	}
 }
 
@@ -359,7 +331,7 @@ func (p *Pipeline) smokeTest(ctx context.Context, taskID string, gap Gap, stageD
 	res, h, err := p.Run.Run(executor.RunRequest{
 		TaskID: taskID, SessionID: p.SessionID,
 		ToolID: "forge-staging", Argv: argv, Dir: stageDir,
-		Timeout: 25 * time.Second, Text: gap.TaskText,
+		Timeout: 25 * time.Second,
 	})
 	if err != nil {
 		return err
@@ -380,7 +352,7 @@ func (p *Pipeline) smokeTest(ctx context.Context, taskID string, gap Gap, stageD
 		res2, h2, err2 := p.Run.Run(executor.RunRequest{
 			TaskID: taskID, SessionID: p.SessionID,
 			ToolID: "forge-staging", Argv: argv2,
-			Timeout: 25 * time.Second, Text: gap.TaskText,
+			Timeout: 25 * time.Second,
 		})
 		if err2 != nil {
 			return err2

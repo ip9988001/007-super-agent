@@ -1,7 +1,7 @@
 // Package config 是 007 超级 Agent 的环境配置加载（env.loader）。
 //
 // 设计依据（《超级Agent-全新设计方案》v1.5，第 7 轮）：
-//   - 配置项 WORKER_MODEL / ADVISOR_MODEL / ADVISOR_MODE，缺失给默认值并记一条
+//   - 配置项 WORKER_MODEL，缺失给默认值并记一条
 //     日志，绝不因缺配置拒绝启动。
 //   - 配置文件只读路径、不读内容进日志：日志里只许出现键名，绝不出现值
 //     （密钥、Token 只认键名，值永远不进日志、不进账本）。
@@ -18,20 +18,11 @@ import (
 	"time"
 )
 
-// AdvisorMode 的三档（第 7 轮）：STANDARD 审三处、ECONOMY 只审交活、OFF。
-const (
-	AdvisorStandard = "STANDARD"
-	AdvisorEconomy  = "ECONOMY"
-	AdvisorOff      = "OFF"
-)
-
 // Config 是全部环境配置。Defaults() 给出默认值；Load() 用 .env 覆盖。
 type Config struct {
-	WorkerModel  string
-	AdvisorModel string
-	AdvisorMode  string
-	DataDir      string
-	ListenAddr   string
+	WorkerModel string
+	DataDir     string
+	ListenAddr  string
 	// MergeWindow：同 task_id 的信在这个窗口内合并（旧 waker 60 秒）。
 	MergeWindow time.Duration
 	// ForcedWake：首封等超过此时长强制处理，防饿死（旧 waker 180 秒）。
@@ -75,8 +66,6 @@ type Config struct {
 func Defaults() *Config {
 	return &Config{
 		WorkerModel:           "deepseek-flash",
-		AdvisorModel:          "deepseek-reasoner",
-		AdvisorMode:           AdvisorStandard,
 		DataDir:               "./data",
 		ListenAddr:            "127.0.0.1:6262",
 		MergeWindow:           60 * time.Second,
@@ -107,7 +96,7 @@ func Load() (*Config, error) {
 		}
 	}
 	if path == "" {
-		cfg.Missing = []string{"WORKER_MODEL", "ADVISOR_MODEL", "ADVISOR_MODE", "DATA_DIR", "LISTEN_ADDR"}
+		cfg.Missing = []string{"WORKER_MODEL", "DATA_DIR", "LISTEN_ADDR"}
 		return cfg, nil
 	}
 	cfg.EnvFile = path
@@ -126,8 +115,6 @@ func Load() (*Config, error) {
 		}
 	}
 	set("WORKER_MODEL", &cfg.WorkerModel)
-	set("ADVISOR_MODEL", &cfg.AdvisorModel)
-	set("ADVISOR_MODE", &cfg.AdvisorMode)
 	set("DATA_DIR", &cfg.DataDir)
 	set("LISTEN_ADDR", &cfg.ListenAddr)
 	if v, ok := kv["MERGE_WINDOW_S"]; ok {
@@ -161,12 +148,6 @@ func Load() (*Config, error) {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			cfg.ForgeDailyBudgetMilli = int64(n)
 		}
-	}
-	switch cfg.AdvisorMode {
-	case AdvisorStandard, AdvisorEconomy, AdvisorOff:
-	default:
-		cfg.Missing = append(cfg.Missing, "ADVISOR_MODE(invalid, fallback STANDARD)")
-		cfg.AdvisorMode = AdvisorStandard
 	}
 	// SHADOW_MODE：.env 里的值先行，环境变量再覆盖（部署时不用改文件就能开影子）。
 	if v, ok := kv["SHADOW_MODE"]; ok {

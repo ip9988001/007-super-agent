@@ -54,27 +54,20 @@ func main() {
 	defer ledger.Close(led)
 
 	// ---- 种子账本：重复失败 ----
-	seed := func(toolID, command, verdict string, n int) {
+	seed := func(toolID, command string, n int) {
 		for i := 0; i < n; i++ {
-			status := "failure"
-			exitCode := 1
-			if verdict != "" {
-				status = "success"
-				exitCode = 0
-			}
 			if _, err := led.RecordExecution(ledger.ExecutionRecord{
 				SessionID: "seed", TaskID: fmt.Sprintf("seed-%s-%s-%d", toolID, command, i),
-				ToolID: toolID, Command: command, ExitCode: exitCode,
-				Status: status, AdvisorVerdict: verdict, ErrHead: "seed failure " + toolID,
+				ToolID: toolID, Command: command, ExitCode: 1,
+				Status: "failure", ErrHead: "seed failure " + toolID,
 			}); err != nil {
 				log.Fatal(err)
 			}
 		}
 	}
-	seed("cap-ops-true", "true --bad", "", 3)         // exec_fail ×3
-	seed("cap-ops-true", "probe cap-ops-true", "", 3) // probe_fail ×3
-	seed("cap-ops-true", "true", "HALT", 3)           // advisor_halt ×3
-	seed("cap-ops-git", "git --bad", "", 2)           // 低于阈值
+	seed("cap-ops-true", "true --bad", 3)         // exec_fail ×3
+	seed("cap-ops-true", "probe cap-ops-true", 3) // probe_fail ×3
+	seed("cap-ops-git", "git --bad", 2)           // 低于阈值
 
 	// ---- 种子费用：今天 300 毫分；前 7 天两天 300、五天 50（均值 121，
 	// 今天 300 > 2×121，突增；7 天内突增 3 天，够提议阈值）----
@@ -85,10 +78,6 @@ func main() {
 	}
 	db, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "ledger.db"))
 	if err != nil {
-		log.Fatal(err)
-	}
-	// 校验工具直连账本写种子：busy_timeout=5000，与账本写入口同一口径。
-	if _, err := db.Exec(`PRAGMA busy_timeout=5000`); err != nil {
 		log.Fatal(err)
 	}
 	loc := beijingNow().Location()
@@ -143,7 +132,6 @@ func main() {
 	reply := `{"lessons":["入口路径坏了要先验再改","费用突增要查哪类任务在烧钱"],"proposals":[
 {"signature":"exec_fail:cap-ops-true","kind":"registry_entrypoint_fix","tool_id":"cap-ops-true","new_entry_point":"true","text":"把入口改为 true"},
 {"signature":"probe_fail:cap-ops-true","kind":"constitution","text":"宪法加一条探针口径"},
-{"signature":"advisor_halt:cap-ops-true","kind":"triage_prompt","text":"分诊提示词加一条"},
 {"signature":"expense_spike","kind":"other","text":"费用连续突增，查一下哪类任务在烧钱"},
 {"signature":"exec_fail:cap-ops-git","kind":"registry_entrypoint_fix","tool_id":"cap-ops-git","new_entry_point":"true","text":"低于阈值应被丢弃"}
 ]}`
@@ -168,8 +156,8 @@ func main() {
 	}
 	fmt.Printf("review %s: signals=%d lessons=%d proposals=%d applied=%d pending=%d rejected=%d cost=%d 毫分\n",
 		date, res.Signals, res.Lessons, res.Proposals, res.Applied, res.Pending, res.Rejected, res.CostMilli)
-	if res.Proposals != 4 || res.Applied != 1 || res.Pending != 3 {
-		fail("提议数 proposals=%d applied=%d pending=%d, want 4/1/3", res.Proposals, res.Applied, res.Pending)
+	if res.Proposals != 3 || res.Applied != 1 || res.Pending != 2 {
+		fail("提议数 proposals=%d applied=%d pending=%d, want 3/1/2", res.Proposals, res.Applied, res.Pending)
 	}
 	props, err := led.ListProposals("", 10)
 	if err != nil {

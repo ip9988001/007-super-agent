@@ -1,11 +1,11 @@
-// Package triage 是 007 超级 Agent 的分诊（大脑核心）：四选一 + 工具定位。
+// Package triage 是 007 超级 Agent 的分诊（大脑核心）：三选一 + 工具定位。
 //
 // 设计依据（《超级Agent-全新设计方案》v1.5，第 1、4 轮）：
-//   - 四选一：DIRECT 不用工具直接答；TOOL 要动工具走执行；META 元配置自己做；
+//   - 三选一：DIRECT 不用工具直接答；TOOL 要动工具走执行；
 //     AGENT 多步任务走主循环（对齐二号 Step 1+Step 4：主模型逐轮调工具，看到结果再决定下一步）。
 //   - Tier-0 规则 0 token 先行：已注册前缀 / 定时任务；未命中走 Tier-1。
 //   - Tier-1 模型分诊：固定前缀、短 JSON 输出，只回一行
-//     {"route":"DIRECT|TOOL|META","tool_id":"...","reason":"..."}。
+//     {"route":"DIRECT|TOOL|AGENT","tool_id":"...","reason":"..."}。
 //   - 工具定位最多 1–2 次模型调用：Tier-0 直取 L3；自然语言先取 L2 再取 L3。
 //   - 分诊①类无计数器是旧系统未验证的缺口：每次分诊都写
 //     ledger.db triage_metrics，不靠模型自觉记账。
@@ -42,13 +42,12 @@ var (
 	ErrProbeFailed    = errors.New("triage: 工具预检探针失败")
 )
 
-// Route 是分诊四选一。
+// Route 是分诊三选一。
 type Route string
 
 const (
 	RouteDirect Route = "DIRECT" // 不用工具直接答
 	RouteTool   Route = "TOOL"   // 要动工具走执行
-	RouteMeta   Route = "META"   // 元配置自己做
 	RouteAgent  Route = "AGENT"  // 多步任务走主循环（对齐二号 Step 1+Step 4）
 )
 
@@ -64,7 +63,7 @@ type Input struct {
 // Decision 是一次分诊的结论。
 type Decision struct {
 	Route      Route
-	ToolID     string   // TOOL 时必填；DIRECT/META 为空
+	ToolID     string   // TOOL 时必填；DIRECT 为空
 	Tier       int      // 0=规则直出，1=模型分诊
 	Reason     string   // 规则或模型给出的理由
 	Candidates []string // Tier-0 多候选时收窄的候选集
@@ -168,13 +167,12 @@ func matchPrefix(text, prefix string) bool {
 // 主循环：三选一改为四选一，新增 AGENT——需要多个工具按顺序分步完成，
 // 或一个工具一次做不完、必须拆成多步的任务（先做 A、再做 B、最后汇总）。
 // AGENT 只定去向，不挑具体工具，主循环逐轮决定调哪个；单步路径行为不变。
-const triagePromptHead = `你是 007 超级 Agent 的分诊器。只按下面四选一判，不解释、不多说。
+const triagePromptHead = `你是 007 超级 Agent 的分诊器。只按下面三选一判，不解释、不多说。
 DIRECT：不用任何工具，凭已有知识直接答（闲聊、常识、判断、解释）。
 TOOL：必须动工具（取数、跑代码、动文件、出成品）才能做，且一步就能做完。
-META：改 Agent 自身配置、定时任务、行为规则，不动外部工具。
 AGENT：需要多个工具按顺序分步完成，或一个工具一次做不完、必须拆成多步的任务（先做 A、再做 B、最后汇总）。
-只回一行 JSON，不许加别的内容：{"route":"DIRECT|TOOL|META|AGENT","tool_id":"...","reason":"..."}
-TOOL 时 tool_id 必填且必须是总账里真实存在的工具；DIRECT/META/AGENT 时 tool_id 留空。
+只回一行 JSON，不许加别的内容：{"route":"DIRECT|TOOL|AGENT","tool_id":"...","reason":"..."}
+TOOL 时 tool_id 必填且必须是总账里真实存在的工具；DIRECT/AGENT 时 tool_id 留空。
 `
 
 // CompactToolList 生成紧凑工具清单：每条一行「tool_id: 一句话」。
@@ -192,7 +190,7 @@ func CompactToolList(reg *registry.Registry, candidates []string) string {
 		listed := 0
 		for _, id := range candidates {
 			e, ok := reg.Entry(id)
-			if !ok || !e.Available || !e.Executable() || e.Hidden || reg.ProbeFailed(id) {
+			if !ok || !e.Available || !e.Executable() || reg.ProbeFailed(id) {
 				continue
 			}
 			fmt.Fprintf(&b, "- %s: %s\n", e.ToolID, truncateRunes(e.OneLiner, 200))
@@ -205,7 +203,7 @@ func CompactToolList(reg *registry.Registry, candidates []string) string {
 	var b strings.Builder
 	for _, cat := range registry.Categories() {
 		for _, e := range reg.EntriesByCategory(cat) {
-			if !e.Available || !e.Executable() || e.Hidden || reg.ProbeFailed(e.ToolID) {
+			if !e.Available || !e.Executable() || reg.ProbeFailed(e.ToolID) {
 				continue
 			}
 			fmt.Fprintf(&b, "- %s: %s\n", e.ToolID, truncateRunes(e.OneLiner, 200))
@@ -228,7 +226,7 @@ func truncateRunes(s string, n int) string {
 // 跨调用内容固定才能命中缓存。candidates 非空时只列候选集。
 func BuildTriageFrozen(reg *registry.Registry, candidates []string) string {
 	return triagePromptHead +
-		"可用工具清单（只许从中挑 tool_id，清单外的一律非法；没有合适的工具就回 DIRECT 或 META，不要编 tool_id）：\n" +
+		"可用工具清单（只许从中挑 tool_id，清单外的一律非法；没有合适的工具就回 DIRECT，不要编 tool_id）：\n" +
 		CompactToolList(reg, candidates)
 }
 
@@ -251,8 +249,8 @@ func BuildTriagePromptNarrowed(reg *registry.Registry, text string, candidates [
 }
 
 // ParseTriageReply 解析并校验模型的一行 JSON 回复。
-// 校验：route 必须是四选一；TOOL 必须带 tool_id 且在总账里且可用；
-// DIRECT/META/AGENT 带了不存在的 tool_id 也算错（已知 tool_id 则忽略，不进结论）。
+// 校验：route 必须是三选一；TOOL 必须带 tool_id 且在总账里且可用；
+// DIRECT/AGENT 带了不存在的 tool_id 也算错（已知 tool_id 则忽略，不进结论）。
 func ParseTriageReply(reply string, reg *registry.Registry) (Decision, error) {
 	start := strings.Index(reply, "{")
 	end := strings.LastIndex(reply, "}")
@@ -269,7 +267,7 @@ func ParseTriageReply(reply string, reg *registry.Registry) (Decision, error) {
 	}
 	route := Route(strings.ToUpper(strings.TrimSpace(raw.Route)))
 	switch route {
-	case RouteDirect, RouteMeta, RouteAgent:
+	case RouteDirect, RouteAgent:
 		if id := strings.TrimSpace(raw.ToolID); id != "" {
 			if _, ok := reg.Entry(id); !ok {
 				return Decision{}, fmt.Errorf("%w: unknown tool_id %q", ErrInvalidReply, id)
@@ -311,10 +309,11 @@ func ResolveTool(reg *registry.Registry, toolID string) (*registry.Entry, string
 	if !e.Available {
 		return nil, "", fmt.Errorf("%w: %q", ErrToolNotAllowed, toolID)
 	}
-	// 默认隐藏的工具（未过试用期的锻造工具）不可派单，验证通过改回
-	// hidden=false 后才能用；分诊阶段就拦住，不进执行。
-	if e.Hidden {
-		return nil, "", fmt.Errorf("%w: %q is hidden (unverified)", ErrToolNotAllowed, toolID)
+	// G4-20 号：知识条目不可执行——Available 只说明在册可用，执行层
+	// 只认 cli/service/native；不可执行的直接拒绝，不再往下走探针、
+	// L1/L2/L3。
+	if !e.Executable() {
+		return nil, "", fmt.Errorf("%w: %q", ErrToolNotAllowed, toolID)
 	}
 	if reg.NeedsProbe(toolID) {
 		if err := reg.Probe(toolID); err != nil {

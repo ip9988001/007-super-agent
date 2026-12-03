@@ -3,7 +3,6 @@ package selfevolve
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -16,7 +15,6 @@ import (
 
 	"007-super-agent/internal/forge"
 	"007-super-agent/internal/ledger"
-	"007-super-agent/internal/memlock"
 	"007-super-agent/internal/memory"
 	"007-super-agent/internal/registry"
 )
@@ -37,9 +35,6 @@ const (
 	RebuildWeekday = time.Sunday
 	// CheckInterval：常驻循环的轮询间隔（照抄 RefineLoop/BackupLoop）。
 	CheckInterval = 60 * time.Second
-	// SelfEvolveLongDuration 是自查/锻造/重建耗时告警线（20 分钟）：
-	// 与 04:00 精炼只隔 30 分钟，超 20 分钟记一条告警。
-	SelfEvolveLongDuration = 20 * time.Minute
 	// SummaryModel：当日汇总费用行的 model 字段标记——汇总行的
 	// token 与费用与调用行重复，汇总时必须排除该标记（见
 	// ledger.SummarizeExpenseByTask），否则当日费用会 double count。
@@ -144,64 +139,35 @@ func (l *Loop) Run(ctx context.Context) {
 
 // maybeRun 是 Run 的一次窗口检查（抽出来供测试直接调，
 // 用构造的时间测窗口逻辑，不用等真实时钟）。
-// 自查/锻造/重建任一窗口到了，先抢记忆写锁（与 04:00 精炼共用，
-// 见 internal/memlock）：抢不到说明精炼正在写，本次跳过、标记不写，
-// 下个 60 秒 tick 再试；影子模式不写记忆，不抢锁。耗时超 20 分钟
-// 记一条告警（与精炼只隔 30 分钟）。
 func (l *Loop) maybeRun(now time.Time) {
 	date := now.Format("2006-01-02")
-	reviewDue := shouldReview(now, readMarker(reviewMarkerFile(l.dataDir)))
-	forgeDue := shouldReview(now, readMarker(forgeMarkerFile(l.dataDir)))
-	rebuildDue := shouldRebuild(now, readMarker(rebuildMarkerFile(l.dataDir)))
-	if !reviewDue && !forgeDue && !rebuildDue {
-		return
-	}
-	if l.shadow {
-		if reviewDue {
+	if marker := readMarker(reviewMarkerFile(l.dataDir)); shouldReview(now, marker) {
+		if l.shadow {
 			l.logShadowOnce("review", date)
-		}
-		if forgeDue {
-			l.logShadowOnce("forge", date)
-		}
-		if rebuildDue {
-			l.logShadowOnce("rebuild", date)
-		}
-		return
-	}
-	start := time.Now()
-	lk, err := memlock.TryLock(l.dataDir)
-	if err != nil {
-		if errors.Is(err, memlock.ErrLocked) {
-			log.Printf("self-evolve loop: 记忆写锁被占用（精炼正在写），本次自查/锻造/重建跳过，下个 60 秒再试")
-		} else {
-			log.Printf("self-evolve loop: 取记忆写锁失败: %v（本次跳过）", err)
-		}
-		return
-	}
-	defer lk.Unlock()
-	if reviewDue {
-		if _, err := l.ReviewDaily(context.Background(), date); err != nil {
+		} else if _, err := l.ReviewDaily(context.Background(), date); err != nil {
 			log.Printf("self-evolve loop: 自查失败: %v", err)
 		} else if err := writeMarker(reviewMarkerFile(l.dataDir), date); err != nil {
 			log.Printf("self-evolve loop: 写自查标记失败: %v（下个 60 秒会重跑一次）", err)
 		}
 	}
-	if forgeDue {
-		if err := l.runForge(now, date); err != nil {
+	if marker := readMarker(forgeMarkerFile(l.dataDir)); shouldReview(now, marker) {
+		if l.shadow {
+			l.logShadowOnce("forge", date)
+		} else if err := l.runForge(now, date); err != nil {
 			log.Printf("self-evolve loop: 锻造处理失败: %v", err)
 		} else if err := writeMarker(forgeMarkerFile(l.dataDir), date); err != nil {
 			log.Printf("self-evolve loop: 写锻造标记失败: %v（下个 60 秒会重跑一次）", err)
 		}
 	}
-	if rebuildDue {
-		if _, err := l.RebuildWeekly(context.Background(), date); err != nil {
+
+	if marker := readMarker(rebuildMarkerFile(l.dataDir)); shouldRebuild(now, marker) {
+		if l.shadow {
+			l.logShadowOnce("rebuild", date)
+		} else if _, err := l.RebuildWeekly(context.Background(), date); err != nil {
 			log.Printf("self-evolve loop: 重建失败: %v", err)
 		} else if err := writeMarker(rebuildMarkerFile(l.dataDir), date); err != nil {
 			log.Printf("self-evolve loop: 写重建标记失败: %v（下个 60 秒会重跑一次）", err)
 		}
-	}
-	if dur := time.Since(start); dur > SelfEvolveLongDuration {
-		log.Printf("self-evolve loop: 本次自查/锻造/重建耗时 %s，超 %s 告警", dur, SelfEvolveLongDuration)
 	}
 }
 
@@ -243,7 +209,7 @@ type ReviewResult struct {
 }
 
 // runForge 跑一次锻造处理（第 23 步，04:30 窗口）：先处理缺口队列
-// （检索 → 分流 → 蓝图/采用 → 监工 → staging → 注册），再检查试用期
+// （检索 → 分流 → 蓝图/采用 → staging → 注册），再检查试用期
 // （转正/熔断/复活）；周日顺带复查已采用工具的上游状态。
 // 预算耗尽时 ProcessGaps 内部记 PAUSED_BUDGET 并停在步骤边界。
 func (l *Loop) runForge(now time.Time, date string) error {
@@ -296,7 +262,7 @@ func (l *Loop) ReviewDaily(ctx context.Context, date string) (ReviewResult, erro
 			if err := l.mem.WriteWiki(memory.WikiEntry{
 				Kind:    memory.KindSynthesis,
 				Title:   "自进化自查 " + date,
-				Summary: fmt.Sprintf("%s 自查：近 7 天无重复问题（执行失败 0、探针失败 0、监工 HALT 0、费用无突增）。", date),
+				Summary: fmt.Sprintf("%s 自查：近 7 天无重复问题（执行失败 0、探针失败 0、费用无突增）。", date),
 				Body:    fmt.Sprintf("%s 自查：近 7 天账本无重复问题信号，本次未调模型、未花钱。\n\n费用：当日 %d 毫分，前 7 日均 %d 毫分。", date, signals.ExpenseTodayMilli, signals.ExpensePrior7DayMeanMilli),
 			}); err != nil {
 				return res, fmt.Errorf("selfevolve review %s: 写 Wiki 失败: %w", date, err)
@@ -332,9 +298,8 @@ func (l *Loop) ReviewDaily(ctx context.Context, date string) (ReviewResult, erro
 		for _, ls := range out.Lessons {
 			fmt.Fprintf(&body, "- %s\n", ls)
 		}
-		fmt.Fprintf(&body, "\n信号汇总（近 7 天）：执行失败 %d、探针失败 %d、监工 HALT %d、监工 CONCERN %d、分诊错选 %d、费用突增 %v。",
+		fmt.Fprintf(&body, "\n信号汇总（近 7 天）：执行失败 %d、探针失败 %d、分诊错选 %d、费用突增 %v。",
 			sumCounts(signals.ExecFailures), sumCounts(signals.ProbeFailures),
-			sumCounts(signals.AdvisorHalts), sumCounts(signals.AdvisorConcerns),
 			sumCounts(signals.TriageMisfires), signals.ExpenseSpike)
 		if err := l.mem.WriteWiki(memory.WikiEntry{
 			Kind:    memory.KindSynthesis,

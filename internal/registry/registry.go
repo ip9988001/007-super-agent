@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -63,10 +64,6 @@ type StatusTriad struct {
 // Forged 表示由锻造流程注册；Experimental 表示仍在试用期；
 // BlueprintID 是来源蓝图；Risk 是风险分级 low/medium/high；
 // PrivateCLIOnly 表示 GPL/AGPL 口径 B 的独立 CLI 工具，公开打包须跳过。
-// Hidden 表示默认隐藏（第 16 项）：未过试用期 / 未验证的锻造工具先藏起来，
-// 不进任何工具清单、不可派单；验证通过后把 hidden 改回 false 即可放行。
-// FastPath 表示该工具确实零 CLI 参数且原始输出可直接作回执，TOOL 派单才走
-// runTool 快捷路径；默认 false（安全默认走 runAgent），防空参裸调。
 type Entry struct {
 	ToolID         string         `json:"tool_id"`
 	Category       string         `json:"category"`
@@ -89,8 +86,6 @@ type Entry struct {
 	BlueprintID    string         `json:"blueprint_id,omitempty"`
 	Risk           string         `json:"risk,omitempty"`
 	PrivateCLIOnly bool           `json:"private_cli_only,omitempty"`
-	Hidden         bool           `json:"hidden,omitempty"`
-	FastPath       bool           `json:"fast_path,omitempty"`
 }
 
 type registryFile struct {
@@ -161,11 +156,6 @@ type Registry struct {
 	verifiedOverride   map[string]bool
 	probeFailed        map[string]string
 	entryPointOverride map[string]string
-
-	// fullIndexOnce/fullIndexTokensVal：全量索引基线（懒加载省下的 token
-	// 相对它算），只算一次、缓存起来。见 fullIndexTokens。
-	fullIndexOnce      sync.Once
-	fullIndexTokensVal int
 }
 
 // Load 读 DATA_DIR/registry/registry.json 并全量校验：
@@ -210,6 +200,34 @@ func Load(dataDir string, opts ...Option) (*Registry, error) {
 		return nil, err
 	}
 	return rg, nil
+}
+
+// Reload 重读 DATA_DIR/registry/registry.json 并整体替换内部数据表
+// （35 号 SIGHUP 重载）：先 Load 到一个临时 Registry，复用 Load 的
+// 全量校验（必填字段、去重、total 一致、L3 1:1）；校验通过后在写锁
+// 内替换数据表，校验失败则原表不动并记日志、返回错误。
+// 只换数据表：entries / byID / byCat / catMeta / subMeta / version /
+// generated。绝不碰运行中积累的状态：verifiedOverride / probeFailed /
+// entryPointOverride（探针与验证状态）、metrics / sessionID / taskID /
+// dataDir（守护进程侧持有）——新 Load 出来的临时对象里这些是空的
+// 或默认的，换表时只换上面列出的数据表，逐项对照，一张都不能漏。
+func (rg *Registry) Reload() error {
+	tmp, err := Load(rg.dataDir)
+	if err != nil {
+		log.Printf("registry: reload rejected, keeping old table: %v", err)
+		return err
+	}
+	rg.mu.Lock()
+	defer rg.mu.Unlock()
+	rg.entries = tmp.entries
+	rg.byID = tmp.byID
+	rg.byCat = tmp.byCat
+	rg.catMeta = tmp.catMeta
+	rg.subMeta = tmp.subMeta
+	rg.version = tmp.version
+	rg.generated = tmp.generated
+	log.Printf("registry: reloaded %d entries (version=%s)", len(rg.entries), rg.version)
+	return nil
 }
 
 func validateEntry(e *Entry) error {
@@ -307,8 +325,10 @@ func (rg *Registry) Entry(toolID string) (*Entry, bool) {
 	return &cp, true
 }
 
-// effectiveEntryPoint 取一条工具当前生效的 entry_point（覆盖层优先）。
-func (rg *Registry) effectiveEntryPoint(toolID string) (string, bool) {
+// EffectiveEntryPoint 取一条工具当前生效的 entry_point（覆盖层优先）。
+// 公开方法：执行层 BuildArgv 也要走它（G4-21 号），否则自进化修好的
+// 入口探针过了、执行仍跑旧坏路径。调用方只有 Probe 与 BuildArgv。
+func (rg *Registry) EffectiveEntryPoint(toolID string) (string, bool) {
 	e, ok := rg.byID[toolID]
 	if !ok {
 		return "", false
@@ -330,15 +350,14 @@ func (rg *Registry) effectiveEntryPoint(toolID string) (string, bool) {
 // "recall_memory" 根本不存在），执行器启动即失败，整个 15 步计划
 // 0 步完成。执行层只认可执行工具。
 func (e *Entry) Executable() bool {
-	return e.CallType == "cli" || e.CallType == "service"
+	return e.CallType == "cli" || e.CallType == "service" || e.CallType == "native"
 }
 
-// Callable 是一条工具能不能被派单执行：在册、可用、可执行、且未默认隐藏。
+// Callable 是一条工具能不能被派单执行：在册、可用、且可执行。
 // 只看 available 不够：知识条目也标 available:true，但跑不起来。
-// Hidden 的工具（未过试用期的锻造工具）一律不可派单，直到验证通过改回 false。
 func (rg *Registry) Callable(toolID string) bool {
 	e, ok := rg.byID[toolID]
-	return ok && e.Available && e.Executable() && !e.Hidden
+	return ok && e.Available && e.Executable()
 }
 
 // NeedsProbe 判断一条工具在调用前是否需要先跑预检探针（第 14 步 B-03）：
@@ -371,6 +390,24 @@ func (rg *Registry) MarkVerified(toolID string) {
 func (rg *Registry) UnmarkVerified(toolID string) {
 	rg.mu.Lock()
 	defer rg.mu.Unlock()
+	delete(rg.verifiedOverride, toolID)
+}
+
+// MarkUnverified 执行失败后摘掉一条工具的已验证状态（G4-22 号 A）：
+// StatusTriad.Verified 置 false，并清掉本进程内已探针通过的标记，
+// 此后 NeedsProbe 重新返回 true，下次 ResolveTool 强制探针，
+// 探针不过就拒绝调用。只改内存，不写回 registry.json
+// （与 MarkVerified 同口径；进程重启后恢复启动全量重探）。
+// 执行失败未必是入口坏了（也可能是工具本身偶发错），多一次探针
+// 的开销可忽略。不存在的工具直接返回，不报错。
+func (rg *Registry) MarkUnverified(toolID string) {
+	rg.mu.Lock()
+	defer rg.mu.Unlock()
+	e, ok := rg.byID[toolID]
+	if !ok {
+		return
+	}
+	e.StatusTriad.Verified = false
 	delete(rg.verifiedOverride, toolID)
 }
 
@@ -430,7 +467,7 @@ func (rg *Registry) Probe(toolID string) error {
 	}
 	// 探针跑生效的入口（内存覆盖层优先），否则自进化修好的路径
 	// 永远探不到、也永远标不上已验证。
-	ep, _ := rg.effectiveEntryPoint(toolID)
+	ep, _ := rg.EffectiveEntryPoint(toolID)
 	probeCopy := *e
 	probeCopy.EntryPoint = ep
 	if err := ProbeEntry(probeCopy); err != nil {
@@ -731,6 +768,13 @@ func ProbeEntry(e Entry) error {
 	}
 	switch e.CallType {
 	case "doc", "sop", "tool", "mcp", "data":
+		// G4-20 号 A：知识条目不探针是设计——探针的语义是“入口存在性”，
+		// 知识条目没有可执行入口；执行层由 Executable() 拦
+		// （见 triage.go ResolveTool 与 llm.go BuildArgv），不在这里拦，
+		// 否则 CheckRegistry 会把 34 条知识条目全标 broken。
+		return nil
+	case "native":
+		// 原生工具编进二进制里，不用探针找程序。
 		return nil
 	case "service":
 		first := strings.Fields(ep)[0]
@@ -863,59 +907,6 @@ func (rg *Registry) recordViolation(level, toolID string, size, tokens int) {
 		SessionID: rg.sessionID, TaskID: rg.taskID,
 		Level: level, ToolID: toolID, Hit: false,
 		TokensInjected: tokens,
-	})
-}
-
-// SetSession 给记账行换上当前会话/任务标识（前置与执行共用一个 Registry
-// 时，每单开始前调一次；没接记录器时无操作）。
-func (rg *Registry) SetSession(sessionID, taskID string) {
-	rg.mu.Lock()
-	defer rg.mu.Unlock()
-	rg.sessionID, rg.taskID = sessionID, taskID
-}
-
-// fullIndexTokens 是全量索引基线：把注册表里全部大类说明、子类说明、
-// 工具 one-liner 与 tool_id 全摊开要注入的 token 估算（EstimateTokens
-// 口径）。懒加载每次只注入其中一小片，省下的数 = 基线 − 本次注入。
-// 保守口径：未计 L3 工具全文（不在注册表里），故省下的数是下限。
-// 只算一次，缓存起来。
-func (rg *Registry) fullIndexTokens() int {
-	rg.fullIndexOnce.Do(func() {
-		total := 0
-		for _, c := range rg.catMeta {
-			total += EstimateTokens(c.ID + c.Name + c.Description)
-		}
-		for _, s := range rg.subMeta {
-			total += EstimateTokens(s.ID + s.Description)
-		}
-		for _, e := range rg.entries {
-			total += EstimateTokens(e.ToolID + e.OneLiner)
-		}
-		rg.fullIndexTokensVal = total
-	})
-	return rg.fullIndexTokensVal
-}
-
-// RecordIndexLoad 把一次懒加载读索引记进 index_metrics（第 6 项）：
-// level 是 L1/L2/L3，toolID 是 L3 时的子类（L1/L2 传空串），
-// tokensInjected 是本次实际注入的 token 估算。
-// TokensSavedVsFull = 全量基线 − 本次注入（不小于 0），Hit 记 true。
-// 没接记录器时静默跳过（生产 main.go 负责接 LedgerFileRecorder）。
-func (rg *Registry) RecordIndexLoad(level, toolID string, tokensInjected int) {
-	if rg.metrics == nil {
-		return
-	}
-	saved := rg.fullIndexTokens() - tokensInjected
-	if saved < 0 {
-		saved = 0
-	}
-	rg.mu.RLock()
-	sid, tid := rg.sessionID, rg.taskID
-	rg.mu.RUnlock()
-	_ = rg.metrics.RecordIndexMetric(IndexMetric{
-		SessionID: sid, TaskID: tid,
-		Level: level, ToolID: toolID, Hit: true,
-		TokensInjected: tokensInjected, TokensSavedVsFull: saved,
 	})
 }
 

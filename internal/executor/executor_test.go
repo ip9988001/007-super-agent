@@ -2,7 +2,6 @@ package executor
 
 import (
 	"errors"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -10,22 +9,6 @@ import (
 
 	"007-super-agent/internal/ledger"
 )
-
-// stubAdvisor 是监工桩：不伪造真实审查，只按预设 verdict 回。
-type stubAdvisor struct {
-	verdict Verdict
-	note    string
-	calls   []Trigger
-}
-
-func (s *stubAdvisor) CollectEvidenceBundle(task Task, trigger Trigger) (Evidence, error) {
-	return Evidence{TaskText: task.Text, Draft: task.Draft}, nil
-}
-
-func (s *stubAdvisor) Check(evidence Evidence, trigger Trigger) (CheckResult, error) {
-	s.calls = append(s.calls, trigger)
-	return CheckResult{Verdict: s.verdict, Note: s.note}, nil
-}
 
 func openTestLedger(t *testing.T) *ledger.Ledger {
 	t.Helper()
@@ -37,14 +20,14 @@ func openTestLedger(t *testing.T) *ledger.Ledger {
 	return l
 }
 
-func newTestExecutor(l *ledger.Ledger, adv Advisor) *Executor {
-	return &Executor{Ledger: l, Advisor: adv}
+func newTestExecutor(l *ledger.Ledger) *Executor {
+	return &Executor{Ledger: l}
 }
 
 // 短任务内联出结果，stdout 正确，账本记了一行。
 func TestRunInline(t *testing.T) {
 	l := openTestLedger(t)
-	ex := newTestExecutor(l, nil)
+	ex := newTestExecutor(l)
 	r, h, err := ex.Run(RunRequest{
 		TaskID: "t-inline", SessionID: "s1",
 		Argv: []string{"echo", "hi"}, Timeout: 10 * time.Second,
@@ -67,7 +50,7 @@ func TestRunInline(t *testing.T) {
 // 长任务后台返回句柄且 30 秒内不等完；Cancel 后 Wait 到失败结果并记账。
 func TestRunBackgroundReturnsQuickly(t *testing.T) {
 	l := openTestLedger(t)
-	ex := newTestExecutor(l, nil)
+	ex := newTestExecutor(l)
 	start := time.Now()
 	_, h, err := ex.Run(RunRequest{
 		TaskID: "t-bg", SessionID: "s1",
@@ -102,7 +85,7 @@ func TestTimeoutKill(t *testing.T) {
 	MaxTimeout = 2 * time.Second
 	defer func() { MaxTimeout = old }()
 	l := openTestLedger(t)
-	ex := newTestExecutor(l, nil)
+	ex := newTestExecutor(l)
 	start := time.Now()
 	r, h, err := ex.Run(RunRequest{
 		TaskID: "t-timeout", SessionID: "s1",
@@ -123,86 +106,10 @@ func TestTimeoutKill(t *testing.T) {
 	}
 }
 
-// 不可逆动作前调了监工接口，NOTE 通过后照常执行，便签记账。
-func TestPreActionAdvisorCalled(t *testing.T) {
-	l := openTestLedger(t)
-	adv := &stubAdvisor{verdict: VerdictNote, note: "路径确认无误"}
-	ex := newTestExecutor(l, adv)
-	tmp := filepath.Join(t.TempDir(), "del.txt")
-	if err := os.WriteFile(tmp, []byte("x"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	r, _, err := ex.Run(RunRequest{
-		TaskID: "t-pre", SessionID: "s1",
-		Argv: []string{"rm", tmp}, Timeout: 10 * time.Second,
-		Irreversible: true, IrreversibleKind: KindDeleteFile, Text: "删临时文件",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(adv.calls) != 1 || adv.calls[0] != TriggerPreAction {
-		t.Fatalf("监工前审未调用：calls=%v", adv.calls)
-	}
-	if _, err := os.Stat(tmp); !os.IsNotExist(err) {
-		t.Fatal("NOTE 通过后文件应已被删")
-	}
-	if r.AdvisorVerdict != VerdictNote {
-		t.Fatalf("便签未随结果记账：%+v", r)
-	}
-	rows, _ := l.ListExecutions("t-pre", 1)
-	if len(rows) != 1 || rows[0].AdvisorVerdict != string(VerdictNote) {
-		t.Fatalf("账本 advisor_verdict 不对：%v", rows)
-	}
-}
-
-// HALT 停止提交：命令不跑，文件还在，账本记 HALT。
-func TestHaltBlocksSubmit(t *testing.T) {
-	l := openTestLedger(t)
-	adv := &stubAdvisor{verdict: VerdictHalt, note: "路径不对，目标是 /tmp/a 不是 /tmp/b"}
-	ex := newTestExecutor(l, adv)
-	tmp := filepath.Join(t.TempDir(), "keep.txt")
-	if err := os.WriteFile(tmp, []byte("x"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	_, _, err := ex.Run(RunRequest{
-		TaskID: "t-halt", SessionID: "s1",
-		Argv: []string{"rm", tmp}, Timeout: 10 * time.Second,
-		Irreversible: true, IrreversibleKind: KindDeleteFile, Text: "删文件",
-	})
-	if !errors.Is(err, ErrAdvisorHalt) {
-		t.Fatalf("应返回 ErrAdvisorHalt，实际 %v", err)
-	}
-	if _, err := os.Stat(tmp); err != nil {
-		t.Fatal("HALT 后文件不应被删")
-	}
-	rows, _ := l.ListExecutions("t-halt", 1)
-	if len(rows) != 1 || rows[0].AdvisorVerdict != string(VerdictHalt) || rows[0].AdvisorRetryCount != 1 {
-		t.Fatalf("账本 HALT 记录不对：%v", rows)
-	}
-}
-
-// HALT 最多打回 2 轮：第 3 次 HALT 即终局。
-func TestHaltRetryCap(t *testing.T) {
-	l := openTestLedger(t)
-	adv := &stubAdvisor{verdict: VerdictHalt, note: "测试不通过"}
-	ex := newTestExecutor(l, adv)
-	task := Task{TaskID: "t-cap", SessionID: "s1", Text: "交活"}
-	for i := 1; i <= 2; i++ {
-		res, err := ex.Check(task, TriggerDelivery)
-		if !errors.Is(err, ErrAdvisorHalt) || res.RetryCount != i {
-			t.Fatalf("第 %d 次 HALT 应返回 ErrAdvisorHalt 且计数 %d，实际 err=%v res=%+v", i, i, err, res)
-		}
-	}
-	res, err := ex.Check(task, TriggerDelivery)
-	if !errors.Is(err, ErrAdvisorHaltFinal) || res.RetryCount != 3 {
-		t.Fatalf("第 3 次 HALT 应终局，实际 err=%v res=%+v", err, res)
-	}
-}
-
 // HOME 缺失明确报错，不静默跑下去。
 func TestMissingHome(t *testing.T) {
 	l := openTestLedger(t)
-	ex := newTestExecutor(l, nil)
+	ex := newTestExecutor(l)
 	ex.Env = []string{"PATH=/usr/bin:/bin"} // 故意缺 HOME
 	_, _, err := ex.Run(RunRequest{
 		TaskID: "t-env", SessionID: "s1",
@@ -216,7 +123,7 @@ func TestMissingHome(t *testing.T) {
 // stdout 只留末尾 20 行，stderr 开头截 600 字。
 func TestStdoutTailAndErrHead(t *testing.T) {
 	l := openTestLedger(t)
-	ex := newTestExecutor(l, nil)
+	ex := newTestExecutor(l)
 	script := `for i in $(seq 1 30); do echo "line$i"; done; ` +
 		`i=0; while [ $i -lt 800 ]; do printf '错' >&2; i=$((i+1)); done`
 	r, _, err := ex.Run(RunRequest{
@@ -235,53 +142,72 @@ func TestStdoutTailAndErrHead(t *testing.T) {
 	}
 }
 
-// TestReviewShardRecordsStage 是 B-06 的 Stage 落盘：分片审通过后，
-// 该 Stage 的进度（stage_no + 产物路径）写进 execution_ledger，
-// LastStage 能查到，重跑从下一 Stage 接续。
-func TestReviewShardRecordsStage(t *testing.T) {
-	l := openTestLedger(t)
-	ex := newTestExecutor(l, &stubAdvisor{verdict: VerdictNote, note: "ok"})
-	res, err := ex.ReviewShard(Task{
-		TaskID: "t-stage", SessionID: "s1", ToolID: "tool-a",
-		Text: "long job", Command: "run stage 2",
-		StageNo: 2, ArtifactPath: "/tmp/stage2.out",
-	})
-	if err != nil || res.Verdict != VerdictNote {
-		t.Fatalf("ReviewShard = %+v, %v", res, err)
+// G4-9 号：记账失败不丢结果——命令已跑完，Run 返回成功结果，
+// LedgerErr 记下失败，账本里没有这一行（关掉账本模拟记账失败）。
+func TestRunLedgerFailureKeepsResult(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "ledger.db")
+	l, err := ledger.Open(path)
+	if err != nil {
+		t.Fatal(err)
 	}
-	n, p, err := ex.LastStage("t-stage", "tool-a")
-	if err != nil || n != 2 || p != "/tmp/stage2.out" {
-		t.Fatalf("LastStage = (%d, %q), err = %v, want (2, /tmp/stage2.out)", n, p, err)
+	_ = ledger.Close(l) // 关掉账本：此后 RecordExecution 必失败
+	ex := newTestExecutor(l)
+	r, h, err := ex.Run(RunRequest{
+		TaskID: "t-ledger-fail", SessionID: "s1",
+		Argv: []string{"echo", "hi"}, Timeout: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("记账失败不应返回 error：%v", err)
+	}
+	if h != nil {
+		t.Fatal("短任务不应返回后台句柄")
+	}
+	if r.Status != "success" || r.ExitCode != 0 || strings.TrimSpace(r.StdoutTail) != "hi" {
+		t.Fatalf("结果应原样成功：%+v", r)
+	}
+	if r.LedgerErr == "" {
+		t.Fatal("LedgerErr 应记下记账失败，实际为空")
+	}
+	// 账本里确实没有这次执行（重开账本查）。
+	l2, err := ledger.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ledger.Close(l2)
+	rows, err := l2.ListExecutions("t-ledger-fail", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("记账失败的执行不应进账本，实有 %d 行", len(rows))
 	}
 }
 
-// TestReviewShardHaltDoesNotRecordStage：分片被 HALT 打回时不落盘。
-func TestReviewShardHaltDoesNotRecordStage(t *testing.T) {
-	l := openTestLedger(t)
-	ex := newTestExecutor(l, &stubAdvisor{verdict: VerdictHalt, note: "no"})
-	_, err := ex.ReviewShard(Task{
-		TaskID: "t-halt", SessionID: "s1", ToolID: "tool-a",
-		Text: "long job", Command: "run stage 1",
-		StageNo: 1, ArtifactPath: "/tmp/stage1.out",
+// G4-9 号（原生工具分支 runNative）：与 runCmd 同口径，记账失败也返成功结果。
+func TestRunNativeLedgerFailureKeepsResult(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "ledger.db")
+	l, err := ledger.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = ledger.Close(l)
+	ex := newTestExecutor(l)
+	r, h, err := ex.Run(RunRequest{
+		TaskID: "t-ledger-fail-native", SessionID: "s1",
+		Argv: []string{"native:ls", dir}, Timeout: 10 * time.Second,
 	})
-	if err == nil {
-		t.Fatal("HALT should return an error")
+	if err != nil {
+		t.Fatalf("记账失败不应返回 error：%v", err)
 	}
-	n, _, err := ex.LastStage("t-halt", "tool-a")
-	if err != nil || n != 0 {
-		t.Fatalf("LastStage = %d, err = %v, want 0 (no stage recorded)", n, err)
+	if h != nil {
+		t.Fatal("短任务不应返回后台句柄")
 	}
-}
-
-// TestExecutorNoAdvisorByDefault（监工下线回归）：Executor 不接 Advisor
-// 时 Advisor 为 nil，ReviewDelivery 返回 ErrNoAdvisor——
-// 监工已彻底去掉，任何路径都不再调它、不再为它花一分钱。
-func TestExecutorNoAdvisorByDefault(t *testing.T) {
-	ex := &Executor{}
-	if ex.Advisor != nil {
-		t.Fatal("新建 Executor 的 Advisor 应为 nil（不接监工）")
+	if r.Status != "success" || r.ExitCode != 0 {
+		t.Fatalf("原生工具结果应原样成功：%+v", r)
 	}
-	if _, err := ex.ReviewDelivery(Task{TaskID: "t-noadv", SessionID: "s", ToolID: "agent", Text: "x", Draft: "y"}); !errors.Is(err, ErrNoAdvisor) {
-		t.Fatalf("无监工时 ReviewDelivery 应返回 ErrNoAdvisor，实际 err=%v", err)
+	if r.LedgerErr == "" {
+		t.Fatal("LedgerErr 应记下记账失败，实际为空")
 	}
 }

@@ -30,7 +30,7 @@ func stub(taskID, frozen, tail string) (string, int64, int64, error) {
 		return `{"route":"DIRECT","tool_id":"","reason":"常识问答"}`, 10, 10, nil
 	}
 	if strings.Contains(u, "定时任务") || strings.Contains(u, "备份") {
-		return `{"route":"META","tool_id":"","reason":"改自身配置"}`, 10, 10, nil
+		return `{"route":"AGENT","tool_id":"","reason":"改自身配置"}`, 10, 10, nil
 	}
 	if strings.Contains(u, "playbook") {
 		return `{"route":"TOOL","tool_id":"cap-memory-playbooks","reason":""}`, 10, 10, nil
@@ -63,7 +63,7 @@ func main() {
 			fmt.Printf("%s => ERROR: %v\n", t, err)
 			continue
 		}
-		_, err = l.RecordExecution(ledger.ExecutionRecord{TaskID: fmt.Sprintf("sh-%02d", i+1), SessionID: "shadow-verify", ToolID: d.ToolID, Command: "shadow: " + e.EntryPoint, Status: "shadow", AdvisorVerdict: "NOTE", AdvisorNote: "影子回放：只记不跑"})
+		_, err = l.RecordExecution(ledger.ExecutionRecord{TaskID: fmt.Sprintf("sh-%02d", i+1), SessionID: "shadow-verify", ToolID: d.ToolID, Command: "shadow: " + e.EntryPoint, Status: "shadow"})
 		if err != nil {
 			log.Fatal(err)
 		}

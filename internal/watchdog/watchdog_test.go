@@ -499,3 +499,139 @@ func TestSemanticHookRunsAfterRefine(t *testing.T) {
 	w.afterRefineSemantic(context.Background())
 	time.Sleep(100 * time.Millisecond)
 }
+
+// fixtureRegistryManyBroken 搭一个 1 条好 + nBroken 条坏的小总账 + L3 文件。
+// 坏条目的 entry_point 一律指向不存在的命令，探针按 tool_id 前缀判坏。
+func fixtureRegistryManyBroken(t *testing.T, nBroken int) (string, []string) {
+	t.Helper()
+	dir := t.TempDir()
+	entries := []map[string]any{
+		{"tool_id": "cap-good", "category": "fetch", "subcategory": "s1",
+			"call_type": "cli", "entry_point": "good-tool",
+			"output_contract": "ok", "source_file": "s.md", "one_liner": "好的",
+			"available": true},
+	}
+	badIDs := make([]string, 0, nBroken)
+	for i := 1; i <= nBroken; i++ {
+		id := fmt.Sprintf("cap-bad-%d", i)
+		badIDs = append(badIDs, id)
+		entries = append(entries, map[string]any{
+			"tool_id": id, "category": "fetch", "subcategory": "s1",
+			"call_type": "cli", "entry_point": fmt.Sprintf("missing-tool-%d", i),
+			"output_contract": "ok", "source_file": "s.md", "one_liner": "坏的",
+			"available": true})
+	}
+	raw, err := json.Marshal(map[string]any{
+		"version": "test", "generated": "2026-11-17", "total": len(entries), "entries": entries,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "registry"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "registry", "registry.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	l3dir := filepath.Join(dir, "index", "L3")
+	if err := os.MkdirAll(l3dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	full := "# t\n\n## SOP\n- 输入：x\n- 步骤：y\n- 验收：z\n"
+	ids := append([]string{"cap-good"}, badIDs...)
+	for _, id := range ids {
+		if err := os.WriteFile(filepath.Join(l3dir, id+".md"), []byte(full), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir, badIDs
+}
+
+// probeManyBroken 只对 cap-bad- 前缀的条目返回探针错误，其余都通过。
+func probeManyBroken(e registry.Entry) error {
+	if strings.HasPrefix(e.ToolID, "cap-bad-") {
+		return errors.New("命令不存在")
+	}
+	return nil
+}
+
+// TestCheckRegistrySummaryListsAllBroken 是 36 号：7 条坏条目跑
+// CheckRegistry，账本汇总行里 7 个名字全在、checked/ok/broken 数
+// 对得上，且没有“等 N 条”后缀。
+func TestCheckRegistrySummaryListsAllBroken(t *testing.T) {
+	dir, badIDs := fixtureRegistryManyBroken(t, 7)
+	dbPath := filepath.Join(t.TempDir(), "ledger.db")
+	led, err := ledger.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ledger.Close(led)
+	w := New(led, dbPath, probeManyBroken)
+	res, err := w.CheckRegistry(dir)
+	if err != nil {
+		t.Fatalf("CheckRegistry err: %v", err)
+	}
+	if res.Checked != 8 || res.OK != 1 || res.Skipped != 0 || len(res.Broken) != 7 {
+		t.Fatalf("result = %+v, want checked=8 ok=1 skipped=0 broken=7", res)
+	}
+	rows, err := led.ListExecutions("watchdog-daily-check", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("execution_ledger rows = %d, want 1 summary row", len(rows))
+	}
+	r := rows[0]
+	if r.Status != "failure" || r.ExitCode != 1 {
+		t.Fatalf("bad summary row: %+v", r)
+	}
+	for _, want := range []string{"checked=8", "ok=1", "broken=7", "skipped=0"} {
+		if !strings.Contains(r.ErrHead, want) {
+			t.Fatalf("summary ErrHead %q missing %q", r.ErrHead, want)
+		}
+	}
+	for _, id := range badIDs {
+		if !strings.Contains(r.ErrHead, id) {
+			t.Fatalf("summary ErrHead %q missing broken entry %q", r.ErrHead, id)
+		}
+	}
+	if strings.Contains(r.ErrHead, "等") {
+		t.Fatalf("summary ErrHead %q still has truncation suffix", r.ErrHead)
+	}
+}
+
+// TestCheckRegistrySummaryNoBroken 是 36 号：0 条坏时汇总行与改前一致
+// （checked/ok/broken/skipped 数 + "broken: none"）。
+func TestCheckRegistrySummaryNoBroken(t *testing.T) {
+	// 0 条坏的迷你总账：1 条好条目，探针通过、SOP 齐全。
+	dir, _ := fixtureRegistryManyBroken(t, 0)
+	dbPath := filepath.Join(t.TempDir(), "ledger.db")
+	led, err := ledger.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ledger.Close(led)
+	w := New(led, dbPath, probeManyBroken)
+	res, err := w.CheckRegistry(dir)
+	if err != nil {
+		t.Fatalf("CheckRegistry err: %v", err)
+	}
+	if res.Checked != 1 || res.OK != 1 || res.Skipped != 0 || len(res.Broken) != 0 {
+		t.Fatalf("result = %+v, want checked=1 ok=1 skipped=0 broken=0", res)
+	}
+	rows, err := led.ListExecutions("watchdog-daily-check", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("execution_ledger rows = %d, want 1 summary row", len(rows))
+	}
+	r := rows[0]
+	if r.Status != "success" || r.ExitCode != 0 {
+		t.Fatalf("bad summary row: %+v", r)
+	}
+	want := "checked=1 ok=1 broken=0 skipped=0; broken: none"
+	if r.ErrHead != want {
+		t.Fatalf("summary ErrHead = %q, want %q", r.ErrHead, want)
+	}
+}

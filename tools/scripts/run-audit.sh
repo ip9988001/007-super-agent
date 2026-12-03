@@ -1,20 +1,16 @@
 #!/usr/bin/env bash
 # Cloudflare security-audit-skill × Semgrep 双层审计：本地初筛（0 token）→ 由 agent 研判
-# 007 通用版：默认路径均为相对路径/家目录；没有本地规则快照时自动走在线 registry 规则。
 # 用法: run-audit.sh <目标路径> [--registry] [--refresh-rules] [额外 semgrep 参数...]
-#   默认：local  离线本地规则快照（./semgrep-rules，规则更全，不依赖外网；没有则自动走在线规则）
+#   默认：local  离线本地规则快照（/data/workspace/semgrep-rules，规则更全，不依赖外网）
 #   --registry   改走 semgrep registry 在线轻量规则（4s），失败自动回落 local
 #   --refresh-rules  git pull 更新本地规则快照后再扫描
 #   退出码 0=无候选 1=有候选 2=用法错误 3=引擎异常
 set -uo pipefail
 
-export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}"
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-/data/cache}"
 mkdir -p "$XDG_CACHE_HOME" 2>/dev/null || true
-LOCAL_RULES_DIR="${SEMGREP_RULES_DIR:-./semgrep-rules}"
-EXTRA_YAML="${SEMGREP_EXTRA:-}"
-if [ -z "$EXTRA_YAML" ] && [ -f ./security-audit-skill/rules/extra.yaml ]; then
-  EXTRA_YAML="./security-audit-skill/rules/extra.yaml"
-fi
+LOCAL_RULES_DIR="${SEMGREP_RULES_DIR:-/data/workspace/semgrep-rules}"
+EXTRA_YAML="${SEMGREP_EXTRA:-/data/workspace/security-audit-skill/rules/extra.yaml}"
 
 REFRESH=0; MODE="local"; POS=()
 for a in "$@"; do
@@ -32,7 +28,7 @@ if [ -z "$TARGET" ] || [ ! -e "$TARGET" ]; then
   exit 2
 fi
 
-OUT_DIR="${OUT_DIR:-./audit-out}"
+OUT_DIR="${OUT_DIR:-/data/audit-out}"
 mkdir -p "$OUT_DIR"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 RAW="$OUT_DIR/semgrep-$STAMP.json"
@@ -49,12 +45,8 @@ if [ "$REFRESH" = "1" ]; then
   rm -f "$XDG_CACHE_HOME/semgrep_version" 2>/dev/null || true
 fi
 
-REMOTE_RULES=(--config p/default --config p/secrets --config p/sql-injection)
-LOCAL_RULES=(--config "$LOCAL_RULES_DIR/javascript" --config "$LOCAL_RULES_DIR/python" --config "$LOCAL_RULES_DIR/generic")
-if [ -n "$EXTRA_YAML" ]; then
-  REMOTE_RULES+=(--config "$EXTRA_YAML")
-  LOCAL_RULES+=(--config "$EXTRA_YAML")
-fi
+REMOTE_RULES=(--config p/default --config p/secrets --config p/sql-injection --config "$EXTRA_YAML")
+LOCAL_RULES=(--config "$LOCAL_RULES_DIR/javascript" --config "$LOCAL_RULES_DIR/python" --config "$LOCAL_RULES_DIR/generic" --config "$EXTRA_YAML")
 EXCL=(--exclude node_modules --exclude .git --exclude dist --exclude build --exclude vendor)
 
 run_scan() { # $1 = 标签, 其余 = 规则参数

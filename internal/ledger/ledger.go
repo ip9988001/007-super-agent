@@ -6,8 +6,6 @@
 //     连接池开 PRAGMA journal_mode=WAL、PRAGMA busy_timeout=5000；
 //     全部写事务用单个 sync.Mutex 串行化，防 SQLITE_BUSY。
 //   - 第 6 轮坑 2：所有截断先转 []rune 按字符切片，防中文从字节中间劈开乱码。
-//   - 第 7 轮：execution_ledger 新增 advisor_verdict / advisor_retry_count /
-//     advisor_note 三字段；监工消耗记入 expense_ledger。
 //
 // 铁律：写入失败必须返回错误，不许静默吞掉；不写任何密钥、Token。
 package ledger
@@ -16,11 +14,10 @@ import (
 	"database/sql"
 	_ "embed"
 	"fmt"
+	"log"
 	"strings"
 	"sync"
 	"time"
-
-	"007-super-agent/internal/sanitize"
 
 	_ "modernc.org/sqlite"
 )
@@ -45,37 +42,9 @@ func Open(path string) (*Ledger, error) {
 		db.Close()
 		return nil, fmt.Errorf("ledger pragma WAL: %w", err)
 	}
-	if _, err := db.Exec(`PRAGMA synchronous=NORMAL`); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("ledger pragma synchronous: %w", err)
-	}
 	if _, err := db.Exec(`PRAGMA busy_timeout=5000`); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("ledger pragma busy_timeout: %w", err)
-	}
-	// 迁移（线 A）：旧库的 inbox_queue 没有 deadline 列，而 schema.sql 里
-	// 的 idx_inbox_deadline 索引引用该列——必须在建表之前先补列，
-	// 否则旧库执行建表语句会在建索引时报 no such column: deadline。
-	// 表不存在（新库）时跳过，建表语句自带该列。
-	{
-		var hasTable int
-		if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'inbox_queue'`).Scan(&hasTable); err != nil {
-			db.Close()
-			return nil, fmt.Errorf("ledger migrate check inbox table: %w", err)
-		}
-		if hasTable > 0 {
-			var n int
-			if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('inbox_queue') WHERE name = 'deadline'`).Scan(&n); err != nil {
-				db.Close()
-				return nil, fmt.Errorf("ledger migrate check inbox deadline: %w", err)
-			}
-			if n == 0 {
-				if _, err := db.Exec(`ALTER TABLE inbox_queue ADD COLUMN deadline TEXT NOT NULL DEFAULT ''`); err != nil {
-					db.Close()
-					return nil, fmt.Errorf("ledger migrate add inbox deadline: %w", err)
-				}
-			}
-		}
 	}
 	if _, err := db.Exec(schemaSQL); err != nil {
 		db.Close()
@@ -100,48 +69,60 @@ func Open(path string) (*Ledger, error) {
 			}
 		}
 	}
-	// 迁移（线 A P0 修复）：dispatch_events.tokens 改名 dispatch_est_tokens。
-	// 旧库已有 tokens 列时改名（数据保留）；新库建表已用新列名，跳过。
-	// 先查表在不在（新库空表启动时表还不存在，跳过不报错）。
+	// 迁移：007 全进主循环第 2 步，给 inbox_queue 加 session_key
+	// （跨任务会话 key 落盘）。旧库建表时没有这一列，用 ALTER TABLE 补；
+	// 旧行 session_key 为空（''），重放时按无 key 处理（全新会话），
+	// 不破坏现有数据、不补默认值。列名是代码里的常量，不是外部输入。
 	{
-		var hasTable int
-		if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'dispatch_events'`).Scan(&hasTable); err != nil {
+		var n int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('inbox_queue') WHERE name = 'session_key'`).Scan(&n); err != nil {
 			db.Close()
-			return nil, fmt.Errorf("ledger migrate check dispatch_events table: %w", err)
+			return nil, fmt.Errorf("ledger migrate check session_key: %w", err)
 		}
-		if hasTable > 0 {
-			var hasOld, hasNew int
-			if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('dispatch_events') WHERE name = 'tokens'`).Scan(&hasOld); err != nil {
+		if n == 0 {
+			if _, err := db.Exec(`ALTER TABLE inbox_queue ADD COLUMN session_key TEXT NOT NULL DEFAULT ''`); err != nil {
 				db.Close()
-				return nil, fmt.Errorf("ledger migrate check dispatch_events tokens: %w", err)
-			}
-			if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('dispatch_events') WHERE name = 'dispatch_est_tokens'`).Scan(&hasNew); err != nil {
-				db.Close()
-				return nil, fmt.Errorf("ledger migrate check dispatch_events dispatch_est_tokens: %w", err)
-			}
-			if hasOld > 0 && hasNew == 0 {
-				if _, err := db.Exec(`ALTER TABLE dispatch_events RENAME COLUMN tokens TO dispatch_est_tokens`); err != nil {
-					db.Close()
-					return nil, fmt.Errorf("ledger migrate rename dispatch_events tokens: %w", err)
-				}
+				return nil, fmt.Errorf("ledger migrate add session_key: %w", err)
 			}
 		}
 	}
-	// 迁移（规划 v2）：expense_ledger 加 role 列（分角色记账：front_plan /
-	// front_judge / executor；空串表示旧行或未分角色的调用，如分诊/监工）。
-	// 放在 schemaSQL 之后，表一定存在。
+	// 迁移：G1-6 号，给 inbox_queue 加 fail_reason（panic / 失败原因落盘）。
+	// 旧行 fail_reason 为空（''），不补。列名是代码里的常量，不是外部输入。
 	{
 		var n int
-		if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('expense_ledger') WHERE name = 'role'`).Scan(&n); err != nil {
+		if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('inbox_queue') WHERE name = 'fail_reason'`).Scan(&n); err != nil {
 			db.Close()
-			return nil, fmt.Errorf("ledger migrate check expense role: %w", err)
+			return nil, fmt.Errorf("ledger migrate check fail_reason: %w", err)
 		}
 		if n == 0 {
-			if _, err := db.Exec(`ALTER TABLE expense_ledger ADD COLUMN role TEXT NOT NULL DEFAULT ''`); err != nil {
+			if _, err := db.Exec(`ALTER TABLE inbox_queue ADD COLUMN fail_reason TEXT NOT NULL DEFAULT ''`); err != nil {
 				db.Close()
-				return nil, fmt.Errorf("ledger migrate add expense role: %w", err)
+				return nil, fmt.Errorf("ledger migrate add fail_reason: %w", err)
 			}
 		}
+	}
+	// 迁移：R 批 37 号，给 inbox_queue 加 deadline（看门狗终结期限）。
+	// 旧库建表时没有这一列，用 ALTER TABLE 补；旧行 deadline 为空（''），
+	// 看门狗按 updated_ts + WatchdogDeadline 兜底。不破坏现有数据。
+	{
+		var n int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('inbox_queue') WHERE name = 'deadline'`).Scan(&n); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("ledger migrate check deadline: %w", err)
+		}
+		if n == 0 {
+			if _, err := db.Exec(`ALTER TABLE inbox_queue ADD COLUMN deadline TEXT NOT NULL DEFAULT ''`); err != nil {
+				db.Close()
+				return nil, fmt.Errorf("ledger migrate add deadline: %w", err)
+			}
+		}
+	}
+	// 索引：R 批 37 号，idx_inbox_deadline 必须在 deadline 列迁移之后建——
+	// 旧表没有 deadline 列时，在 schema.sql 里建这个索引会让 Open 直接失败
+	// （老行迁移测试复现），所以放这里。
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_inbox_deadline ON inbox_queue(status, deadline)`); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("ledger create idx_inbox_deadline: %w", err)
 	}
 	if err := db.Ping(); err != nil {
 		db.Close()
@@ -177,7 +158,7 @@ func lastLines(s string, n int) string {
 type TriageRecord struct {
 	SessionID string
 	TaskID    string
-	Route     string // DIRECT / TOOL / META
+	Route     string // DIRECT / TOOL / AGENT
 	Tier      int    // 0=规则直出，1=模型分诊
 	ToolID    string
 	TokensIn  int64
@@ -202,20 +183,17 @@ func (l *Ledger) RecordTriage(r TriageRecord) (int64, error) {
 
 // ExecutionRecord 是一次工具执行的回执。
 type ExecutionRecord struct {
-	SessionID         string
-	TaskID            string
-	ToolID            string
-	Command           string
-	ExitCode          int
-	StdoutTail        string // 入库时自动只留末尾 20 行
-	ErrHead           string // 入库时自动按字符截断到 600 字
-	DurationMs        int64
-	Status            string // 为空时按 ExitCode 推导
-	AdvisorVerdict    string // NONE / NOTE / CONCERN / HALT，为空时记 NONE
-	AdvisorRetryCount int    // 0..2
-	AdvisorNote       string // 入库时自动按字符截断到 600 字
-	StageNo           int    // 第 14 步 B-06：长任务已完成 Stage 号，0 表示非分片记录
-	ArtifactPath      string // 第 14 步 B-06：该 Stage 的落盘产物路径
+	SessionID    string
+	TaskID       string
+	ToolID       string
+	Command      string
+	ExitCode     int
+	StdoutTail   string // 入库时自动只留末尾 20 行
+	ErrHead      string // 入库时自动按字符截断到 600 字
+	DurationMs   int64
+	Status       string // 为空时按 ExitCode 推导
+	StageNo      int    // 第 14 步 B-06：长任务已完成 Stage 号，0 表示非分片记录
+	ArtifactPath string // 第 14 步 B-06：该 Stage 的落盘产物路径
 }
 
 // RecordExecution 写一行执行回执。失败返回错误。
@@ -229,18 +207,13 @@ func (l *Ledger) RecordExecution(r ExecutionRecord) (int64, error) {
 			r.Status = "failure"
 		}
 	}
-	if r.AdvisorVerdict == "" {
-		r.AdvisorVerdict = "NONE"
-	}
 	res, err := l.db.Exec(`INSERT INTO execution_ledger
 		(ts, session_id, task_id, tool_id, command, exit_code, stdout_tail, err_head,
-		 duration_ms, status, advisor_verdict, advisor_retry_count, advisor_note,
-		 stage_no, artifact_path)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 duration_ms, status, stage_no, artifact_path)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		time.Now().UTC().Format(time.RFC3339), r.SessionID, r.TaskID, r.ToolID,
 		r.Command, r.ExitCode, lastLines(r.StdoutTail, 20), truncateRunes(r.ErrHead, 600),
-		r.DurationMs, r.Status, r.AdvisorVerdict, r.AdvisorRetryCount,
-		truncateRunes(r.AdvisorNote, 600), r.StageNo, r.ArtifactPath)
+		r.DurationMs, r.Status, r.StageNo, r.ArtifactPath)
 	if err != nil {
 		return 0, fmt.Errorf("ledger insert execution_ledger: %w", err)
 	}
@@ -249,37 +222,19 @@ func (l *Ledger) RecordExecution(r ExecutionRecord) (int64, error) {
 
 // Execution 是从 execution_ledger 读回的一行。
 type Execution struct {
-	ID                int64
-	TS                string
-	SessionID         string
-	TaskID            string
-	ToolID            string
-	Command           string
-	ExitCode          int
-	StdoutTail        string
-	ErrHead           string
-	DurationMs        int64
-	Status            string
-	AdvisorVerdict    string
-	AdvisorRetryCount int
-	AdvisorNote       string
-	StageNo           int
-	ArtifactPath      string
-}
-
-// MaxExecutionID 取 execution_ledger 当前最大 id（无行时为 0）。
-// H-2：computeFactList 按“本次 runAgent 执行窗口”统计调用数——
-// 调用方在 runAgent 开始前记下 MaxExecutionID，只统计 id 大于它的行，
-// 不把之前步骤的账本行算进当前步（多步共用同一 taskID 时，第 2 步
-// 0 调用也不能继承第 1 步的账本）。
-func (l *Ledger) MaxExecutionID() (int64, error) {
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	var n int64
-	if err := l.db.QueryRow(`SELECT COALESCE(MAX(id), 0) FROM execution_ledger`).Scan(&n); err != nil {
-		return 0, fmt.Errorf("ledger max execution id: %w", err)
-	}
-	return n, nil
+	ID           int64
+	TS           string
+	SessionID    string
+	TaskID       string
+	ToolID       string
+	Command      string
+	ExitCode     int
+	StdoutTail   string
+	ErrHead      string
+	DurationMs   int64
+	Status       string
+	StageNo      int
+	ArtifactPath string
 }
 
 // ListExecutions 按任务查执行回执（最新在前，最多 limit 行）。
@@ -288,7 +243,6 @@ func (l *Ledger) ListExecutions(taskID string, limit int) ([]Execution, error) {
 	defer l.mu.RUnlock()
 	rows, err := l.db.Query(`SELECT id, ts, session_id, task_id, tool_id, command,
 		exit_code, stdout_tail, err_head, duration_ms, status,
-		advisor_verdict, advisor_retry_count, advisor_note,
 		stage_no, artifact_path
 		FROM execution_ledger WHERE task_id = ? ORDER BY id DESC LIMIT ?`, taskID, limit)
 	if err != nil {
@@ -300,8 +254,7 @@ func (l *Ledger) ListExecutions(taskID string, limit int) ([]Execution, error) {
 		var e Execution
 		if err := rows.Scan(&e.ID, &e.TS, &e.SessionID, &e.TaskID, &e.ToolID,
 			&e.Command, &e.ExitCode, &e.StdoutTail, &e.ErrHead, &e.DurationMs,
-			&e.Status, &e.AdvisorVerdict, &e.AdvisorRetryCount, &e.AdvisorNote,
-			&e.StageNo, &e.ArtifactPath); err != nil {
+			&e.Status, &e.StageNo, &e.ArtifactPath); err != nil {
 			return nil, fmt.Errorf("ledger scan execution_ledger: %w", err)
 		}
 		out = append(out, e)
@@ -381,7 +334,6 @@ func (l *Ledger) FailedInputs(toolID string, limit int) ([]Execution, error) {
 	defer l.mu.RUnlock()
 	rows, err := l.db.Query(`SELECT id, ts, session_id, task_id, tool_id, command,
 		exit_code, stdout_tail, err_head, duration_ms, status,
-		advisor_verdict, advisor_retry_count, advisor_note,
 		stage_no, artifact_path
 		FROM execution_ledger WHERE tool_id = ? AND status = 'failure'
 		ORDER BY id DESC LIMIT ?`, toolID, limit)
@@ -394,8 +346,7 @@ func (l *Ledger) FailedInputs(toolID string, limit int) ([]Execution, error) {
 		var e Execution
 		if err := rows.Scan(&e.ID, &e.TS, &e.SessionID, &e.TaskID, &e.ToolID,
 			&e.Command, &e.ExitCode, &e.StdoutTail, &e.ErrHead, &e.DurationMs,
-			&e.Status, &e.AdvisorVerdict, &e.AdvisorRetryCount, &e.AdvisorNote,
-			&e.StageNo, &e.ArtifactPath); err != nil {
+			&e.Status, &e.StageNo, &e.ArtifactPath); err != nil {
 			return nil, fmt.Errorf("ledger scan failed inputs: %w", err)
 		}
 		out = append(out, e)
@@ -432,13 +383,10 @@ func (l *Ledger) RecordWatermark(r WatermarkRecord) (int64, error) {
 }
 
 // ExpenseRecord 是一次模型调用的费用行。CostCNYMilli 单位是 0.001 元。
-// Role 是调用角色（规划 v2）：front_plan（前置规划）/ front_judge
-// （前置判回执）/ executor（执行层）；空串表示旧行或未分角色的调用。
 type ExpenseRecord struct {
 	SessionID        string
 	TaskID           string
 	Model            string
-	Role             string
 	PromptTokens     int64
 	CacheHitTokens   int64
 	CacheMissTokens  int64
@@ -446,32 +394,16 @@ type ExpenseRecord struct {
 	CostCNYMilli     int64
 }
 
-// Role 常量（规划 v2 分角色记账）：前置规划 / 前置判回执 / 执行层。
-// ExpenseRoleRollover 是翻新摘要的独立角色（Gemini 审阅 M-5）：
-// 摘要费用不计入规划 ¥0.05 熔断（planCost 只算 front_plan +
-// front_judge），但仍记入总账本。
-// ExpenseRoleAdvisor / ExpenseRoleFrontSummary（H-3）：监工审交付与
-// 最终汇报各有专属标签，不再留空 role——空 role 的调用绕过费用监控，
-// 全任务总费用算不全。
-const (
-	ExpenseRoleFrontPlan    = "front_plan"
-	ExpenseRoleFrontJudge   = "front_judge"
-	ExpenseRoleExecutor     = "executor"
-	ExpenseRoleRollover     = "rollover"
-	ExpenseRoleAdvisor      = "advisor"
-	ExpenseRoleFrontSummary = "front_summary"
-)
-
 // RecordExpense 写一行费用账。失败返回错误。
 func (l *Ledger) RecordExpense(r ExpenseRecord) (int64, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	res, err := l.db.Exec(`INSERT INTO expense_ledger
-		(ts, session_id, task_id, model, role, prompt_tokens, cache_hit_tokens,
+		(ts, session_id, task_id, model, prompt_tokens, cache_hit_tokens,
 		 cache_miss_tokens, completion_tokens, cost_cny_milli)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		time.Now().UTC().Format(time.RFC3339), r.SessionID, r.TaskID, r.Model,
-		r.Role, r.PromptTokens, r.CacheHitTokens, r.CacheMissTokens,
+		r.PromptTokens, r.CacheHitTokens, r.CacheMissTokens,
 		r.CompletionTokens, r.CostCNYMilli)
 	if err != nil {
 		return 0, fmt.Errorf("ledger insert expense_ledger: %w", err)
@@ -507,68 +439,25 @@ func (l *Ledger) SummarizeExpense(sessionID string) (ExpenseSummary, error) {
 	return s, nil
 }
 
-// TaskExpense 汇总某任务的模型调用次数与费用（供派单回执用）。
-// 无记录时返回全零，不报错。只读，不写库。
-func (l *Ledger) TaskExpense(taskID string) (calls, costCNYMilli int64, err error) {
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	err = l.db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(cost_cny_milli),0)
-		FROM expense_ledger WHERE task_id = ?`, taskID).Scan(&calls, &costCNYMilli)
-	if err != nil {
-		return 0, 0, fmt.Errorf("ledger task expense: %w", err)
-	}
-	return calls, costCNYMilli, nil
-}
-
-// TaskCostByRoles 按角色汇总某任务的费用（规划 v2 硬熔断用）：
-// 只加指定角色的 cost_cny_milli 之和（单位 0.001 元）。
-// 无记录时返回 0，不报错。只读，不写库。
-func (l *Ledger) TaskCostByRoles(taskID string, roles ...string) (int64, error) {
-	if len(roles) == 0 {
-		return 0, nil
-	}
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	placeholders := make([]string, len(roles))
-	args := make([]any, 0, len(roles)+1)
-	args = append(args, taskID)
-	for i, r := range roles {
-		placeholders[i] = "?"
-		args = append(args, r)
-	}
-	q := `SELECT COALESCE(SUM(cost_cny_milli),0) FROM expense_ledger
-		WHERE task_id = ? AND role IN (` + strings.Join(placeholders, ",") + `)`
-	var cost int64
-	if err := l.db.QueryRow(q, args...).Scan(&cost); err != nil {
-		return 0, fmt.Errorf("ledger task cost by roles: %w", err)
-	}
-	return cost, nil
-}
-
 // ---- inbox_queue：网关持久化入队队列（第 14 步 B-02）----
 
 // InboxStatus 是 inbox_queue 一行的状态。
 const (
-	InboxPending  = "PENDING"  // 待处理
-	InboxRunning  = "RUNNING"  // 已取走未确认
-	InboxDone     = "DONE"     // 已确认
-	InboxFailed   = "FAILED"   // 已失败
-	InboxRejected = "REJECTED" // 前置校验拒绝（线 A：派单核心指令超限等）
-	InboxTimeout  = "TIMEOUT"  // 看门狗超时置位（线 A）
+	InboxPending = "PENDING" // 待处理
+	InboxRunning = "RUNNING" // 已取走未确认
+	InboxDone    = "DONE"    // 已确认
+	InboxFailed  = "FAILED"  // 已失败
+	InboxTimeout = "TIMEOUT" // 看门狗超时置位（R 批 37 号：线 A）
 )
-
-// MaxInboxRequeues 是水位扫荡对同一行的最大重排次数（P0 修复）：
-// 超期 RUNNING 行最多重排 2 次；第 3 次超期直接置 FAILED 并写失败回信，
-// 绝不让“重排 → 重写 deadline”无限死循环。
-const MaxInboxRequeues = 2
 
 // InboxRecord 是一次入队的信。
 type InboxRecord struct {
-	SessionID string
-	TaskID    string
-	Seq       int64 // 发信方给的入站序号；0 表示发信方没给序号，不做去重
-	Source    string
-	Text      string
+	SessionID  string
+	SessionKey string // 跨任务会话 key；空表示全新会话
+	TaskID     string
+	Seq        int64 // 发信方给的入站序号；0 表示发信方没给序号，不做去重
+	Source     string
+	Text       string
 }
 
 // InboxRow 是从 inbox_queue 读回的一行。
@@ -576,6 +465,7 @@ type InboxRow struct {
 	ID         int64
 	TS         string
 	SessionID  string
+	SessionKey string
 	TaskID     string
 	Seq        int64
 	Source     string
@@ -588,8 +478,10 @@ type InboxRow struct {
 }
 
 // EnqueueInbox 先落盘再回执：同一事务里写 PENDING 行，返回行 id。
-// seq>0 且同 (task_id, seq) 已有 PENDING/RUNNING 行时视为重复投递，
+// seq>0 且同 (task_id, seq) 已有 PENDING/RUNNING/DONE 行时视为重复投递，
 // 返回 inserted=false，不写新行（调用方直接回合并回执）。
+// G2-24 号附带发现（网关收尾）：DONE 后重投同一 seq 也走这条去重分支，
+// 不再落到 INSERT 撞 (task_id, inbound_seq) 唯一约束回 500。
 // seq==0 时每条都是独立投递，恒插入。失败返回错误，调用方不得发回执。
 func (l *Ledger) EnqueueInbox(r InboxRecord) (id int64, inserted bool, err error) {
 	l.mu.Lock()
@@ -603,18 +495,21 @@ func (l *Ledger) EnqueueInbox(r InboxRecord) (id int64, inserted bool, err error
 	if r.Seq > 0 {
 		var n int
 		if err := tx.QueryRow(`SELECT COUNT(*) FROM inbox_queue
-			WHERE task_id = ? AND inbound_seq = ? AND status IN ('PENDING','RUNNING')`,
+			WHERE task_id = ? AND inbound_seq = ? AND status IN ('PENDING','RUNNING','DONE')`,
 			r.TaskID, r.Seq).Scan(&n); err != nil {
 			return 0, false, fmt.Errorf("ledger inbox dedup check: %w", err)
 		}
 		if n > 0 {
+			// G2-24 号：判重时记一行日志（只记 task_id + seq），
+			// 否则去重完全不可见。调用方仍只拿到 inserted=false。
+			log.Printf("ledger inbox dedup task=%s seq=%d", r.TaskID, r.Seq)
 			return 0, false, nil
 		}
 	}
 	res, err := tx.Exec(`INSERT INTO inbox_queue
-		(ts, session_id, task_id, inbound_seq, source, text, status, retry_count, created_ts, updated_ts)
-		VALUES (?, ?, ?, ?, ?, ?, 'PENDING', 0, ?, ?)`,
-		now, r.SessionID, r.TaskID, r.Seq, r.Source, r.Text, now, now)
+		(ts, session_id, session_key, task_id, inbound_seq, source, text, status, retry_count, created_ts, updated_ts)
+		VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', 0, ?, ?)`,
+		now, r.SessionID, r.SessionKey, r.TaskID, r.Seq, r.Source, r.Text, now, now)
 	if err != nil {
 		return 0, false, fmt.Errorf("ledger inbox insert: %w", err)
 	}
@@ -632,7 +527,7 @@ func (l *Ledger) EnqueueInbox(r InboxRecord) (id int64, inserted bool, err error
 func (l *Ledger) ListInboxByStatus(status string) ([]InboxRow, error) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
-	rows, err := l.db.Query(`SELECT id, ts, session_id, task_id, inbound_seq,
+	rows, err := l.db.Query(`SELECT id, ts, session_id, session_key, task_id, inbound_seq,
 		source, text, status, retry_count, deadline, created_ts, updated_ts
 		FROM inbox_queue WHERE status = ? ORDER BY id ASC`, status)
 	if err != nil {
@@ -648,30 +543,12 @@ func (l *Ledger) ListStaleInbox(olderThan time.Duration) ([]InboxRow, error) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	cutoff := time.Now().UTC().Add(-olderThan).Format(time.RFC3339)
-	rows, err := l.db.Query(`SELECT id, ts, session_id, task_id, inbound_seq,
+	rows, err := l.db.Query(`SELECT id, ts, session_id, session_key, task_id, inbound_seq,
 		source, text, status, retry_count, deadline, created_ts, updated_ts
-		FROM inbox_queue WHERE status = 'RUNNING' AND retry_count < ?
-		AND updated_ts < ? ORDER BY id ASC`, MaxInboxRequeues, cutoff)
+		FROM inbox_queue WHERE status = 'RUNNING' AND retry_count = 0
+		AND updated_ts < ? ORDER BY id ASC`, cutoff)
 	if err != nil {
 		return nil, fmt.Errorf("ledger query stale inbox: %w", err)
-	}
-	defer rows.Close()
-	return scanInboxRows(rows)
-}
-
-// ListExhaustedStaleInbox 读出已超期且重排次数已用完的 RUNNING 行
-// （retry_count >= MaxInboxRequeues）：调用方不再重排，直接置 FAILED
-// 并写失败回信。
-func (l *Ledger) ListExhaustedStaleInbox(olderThan time.Duration) ([]InboxRow, error) {
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	cutoff := time.Now().UTC().Add(-olderThan).Format(time.RFC3339)
-	rows, err := l.db.Query(`SELECT id, ts, session_id, task_id, inbound_seq,
-		source, text, status, retry_count, deadline, created_ts, updated_ts
-		FROM inbox_queue WHERE status = 'RUNNING' AND retry_count >= ?
-		AND updated_ts < ? ORDER BY id ASC`, MaxInboxRequeues, cutoff)
-	if err != nil {
-		return nil, fmt.Errorf("ledger query exhausted stale inbox: %w", err)
 	}
 	defer rows.Close()
 	return scanInboxRows(rows)
@@ -681,7 +558,7 @@ func scanInboxRows(rows *sql.Rows) ([]InboxRow, error) {
 	var out []InboxRow
 	for rows.Next() {
 		var r InboxRow
-		if err := rows.Scan(&r.ID, &r.TS, &r.SessionID, &r.TaskID, &r.Seq,
+		if err := rows.Scan(&r.ID, &r.TS, &r.SessionID, &r.SessionKey, &r.TaskID, &r.Seq,
 			&r.Source, &r.Text, &r.Status, &r.RetryCount, &r.Deadline, &r.CreatedTS, &r.UpdatedTS); err != nil {
 			return nil, fmt.Errorf("ledger scan inbox_queue: %w", err)
 		}
@@ -704,6 +581,25 @@ func (l *Ledger) MarkInboxRunning(id int64) error {
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return fmt.Errorf("ledger inbox mark RUNNING: id %d 不是 PENDING 行", id)
+	}
+	return nil
+}
+
+// TouchInboxRunningByTaskID 刷新一行的 updated_ts（G2-13 号：Run 每轮续命用）：
+// 只刷新当前状态为 RUNNING 的行——行已被确认/重排时返回“没有 RUNNING 行”
+// 错误，调用方只记日志、不中断任务。按 task_id 改，不按行 id：Run 里
+// 只有 task_id，没有行号。
+func (l *Ledger) TouchInboxRunningByTaskID(taskID string) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	res, err := l.db.Exec(`UPDATE inbox_queue SET updated_ts = ?
+		WHERE task_id = ? AND status = 'RUNNING'`,
+		time.Now().UTC().Format(time.RFC3339), taskID)
+	if err != nil {
+		return fmt.Errorf("ledger inbox touch RUNNING: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("ledger inbox touch RUNNING: task %s 没有 RUNNING 行", taskID)
 	}
 	return nil
 }
@@ -742,38 +638,19 @@ func (l *Ledger) MarkInboxFailed(id int64) error {
 	return nil
 }
 
-// RequeueInbox 按行 id 把一行 RUNNING 行重排回 PENDING（水位超时自动重排）：
-// retry_count+1，最多重排 MaxInboxRequeues 次；调用方只对
-// retry_count < MaxInboxRequeues 的行调本方法（超限的行走 FAILED）。
-func (l *Ledger) RequeueInbox(id int64) error {
+// MarkInboxFailedReason 与 MarkInboxFailed 同口径，另把原因写进 fail_reason 列
+// （G1-6 号；原函数保留，签名不动）。reason 由调用方截断。
+func (l *Ledger) MarkInboxFailedReason(id int64, reason string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	res, err := l.db.Exec(`UPDATE inbox_queue
-		SET status = 'PENDING', retry_count = retry_count + 1, updated_ts = ?
-		WHERE id = ? AND status = 'RUNNING' AND retry_count < ?`,
-		time.Now().UTC().Format(time.RFC3339), id, MaxInboxRequeues)
-	if err != nil {
-		return fmt.Errorf("ledger inbox requeue: %w", err)
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return fmt.Errorf("ledger inbox requeue: id %d 不是可重排的 RUNNING 行", id)
-	}
-	return nil
-}
-
-// MarkInboxRejected 按行 id 把一行 RUNNING 行改成 REJECTED（前置校验拒绝，
-// 如派单核心指令超限）。只在当前状态为 RUNNING 时才改。
-func (l *Ledger) MarkInboxRejected(id int64) error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	res, err := l.db.Exec(`UPDATE inbox_queue SET status = 'REJECTED', updated_ts = ?
+	res, err := l.db.Exec(`UPDATE inbox_queue SET status = 'FAILED', fail_reason = ?, updated_ts = ?
 		WHERE id = ? AND status = 'RUNNING'`,
-		time.Now().UTC().Format(time.RFC3339), id)
+		reason, time.Now().UTC().Format(time.RFC3339), id)
 	if err != nil {
-		return fmt.Errorf("ledger inbox mark REJECTED: %w", err)
+		return fmt.Errorf("ledger inbox mark FAILED: %w", err)
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return fmt.Errorf("ledger inbox mark REJECTED: id %d 不是 RUNNING 行", id)
+		return fmt.Errorf("ledger inbox mark FAILED: id %d 不是 RUNNING 行", id)
 	}
 	return nil
 }
@@ -795,54 +672,17 @@ func (l *Ledger) MarkInboxTimeout(id int64) error {
 	return nil
 }
 
-// SetInboxDeadline 按行 id 写 deadline（RUNNING 行的终结期限）。
-// 只在当前状态为 RUNNING 时才改——取走时由网关在 MarkInboxRunning
-// 之后立即调；重排回 PENDING 的行 deadline 不清零，下次取走时重写。
-func (l *Ledger) SetInboxDeadline(id int64, deadline time.Time) error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	res, err := l.db.Exec(`UPDATE inbox_queue SET deadline = ?, updated_ts = ?
-		WHERE id = ? AND status = 'RUNNING'`,
-		deadline.UTC().Format(time.RFC3339), time.Now().UTC().Format(time.RFC3339), id)
-	if err != nil {
-		return fmt.Errorf("ledger inbox set deadline: %w", err)
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return fmt.Errorf("ledger inbox set deadline: id %d 不是 RUNNING 行", id)
-	}
-	return nil
-}
-
-// TouchInboxRunning 按 task_id 续期 RUNNING 行的 deadline 与 updated_ts
-// （规划 v2 看门狗续期）：长计划（多步判回执）跑过 1800 秒时，前置在每步
-// 派发前调一次，把 deadline 推后 1800 秒并刷新 updated_ts，免得
-// sweepStale / 外部看门狗把还在干活的计划当死任务重排或置 TIMEOUT。
-// 同一 task_id 有多行 RUNNING 时（seq==0 的多条投递）全部续期；
-// 没有 RUNNING 行时返回错误（调用方只记日志，不阻塞任务）。
-func (l *Ledger) TouchInboxRunning(taskID string, deadline time.Time) error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	res, err := l.db.Exec(`UPDATE inbox_queue SET deadline = ?, updated_ts = ?
-		WHERE task_id = ? AND status = 'RUNNING'`,
-		deadline.UTC().Format(time.RFC3339), time.Now().UTC().Format(time.RFC3339), taskID)
-	if err != nil {
-		return fmt.Errorf("ledger inbox touch running: %w", err)
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return fmt.Errorf("ledger inbox touch running: task %s 没有 RUNNING 行", taskID)
-	}
-	return nil
-}
-
 // ListOverdueInbox 读出已超期未终结的 RUNNING 行（看门狗扫荡用）：
 // deadline 已设且早于 now 的；或 deadline 为空（线 A 之前的旧行）
 // 且 updated_ts 早于 now-legacyAge 的。按 id 升序。
+// 注（R 批 37 号）：SELECT 相对档案多一列 session_key，因当前
+// scanInboxRows 按现行 InboxRow 扫（含 session_key）；WHERE 原样。
 func (l *Ledger) ListOverdueInbox(now time.Time, legacyAge time.Duration) ([]InboxRow, error) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	nowStr := now.UTC().Format(time.RFC3339)
 	legacyCutoff := now.Add(-legacyAge).UTC().Format(time.RFC3339)
-	rows, err := l.db.Query(`SELECT id, ts, session_id, task_id, inbound_seq,
+	rows, err := l.db.Query(`SELECT id, ts, session_id, session_key, task_id, inbound_seq,
 		source, text, status, retry_count, deadline, created_ts, updated_ts
 		FROM inbox_queue WHERE status = 'RUNNING' AND
 		((deadline != '' AND deadline < ?) OR (deadline = '' AND updated_ts < ?))
@@ -858,10 +698,6 @@ func (l *Ledger) ListOverdueInbox(now time.Time, legacyAge time.Duration) ([]Inb
 
 // DispatchEvent 是一次派单预算事件：软告警 / 分级裁减 / 超限拒绝 / 看门狗超时。
 // 只记事件摘要，不记派单全文、不记密钥。
-// session_repair / session_resume 复用这张表记会话修复与续跑事件
-// （P2-a 规格 §4.3：修复后记一笔 dispatch_event）。
-// DispatchEstTokens 是派单估算 token 数（EstimateDispatchTokens 保守口径），
-// 字段名刻意与账本费用 token 数区分开，避免线上排障时混淆（P0 修复）。
 type DispatchEvent struct {
 	SessionID         string
 	TaskID            string
@@ -871,24 +707,11 @@ type DispatchEvent struct {
 	Detail            string // 人话摘要（截断 ≤600 字）
 }
 
-// 派单预算事件种类（与 schema.sql dispatch_events.kind 对应）。
+// 派单预算事件种类（与 dispatch_events.kind 对应）。
+// R 批 37 号只补看门狗用的 watchdog_timeout；其余三种的写方
+// 已随旧代码移除，如需恢复再按档案补。
 const (
-	DispatchEventSoftAlert        = "soft_alert"
-	DispatchEventTrimmed          = "trimmed"
-	DispatchEventOverflowRejected = "overflow_rejected"
-	DispatchEventWatchdogTimeout  = "watchdog_timeout"
-	// 会话事件（P2-a）：步历史修复（截残行/补闭合/丢弃）与断点续跑。
-	DispatchEventSessionRepair = "session_repair"
-	DispatchEventSessionResume = "session_resume"
-	// DispatchEventSessionRollover 是会话翻新事件（P2-b）：水位超阈值，
-	// 摘要续接到新会话，旧会话原地保留。
-	DispatchEventSessionRollover = "session_rollover"
-	// DispatchEventSessionArchive 是会话归档事件（P2-b）：已终结且
-	// 7 天未活动的会话挪归档文件夹（不删）。
-	DispatchEventSessionArchive = "session_archive"
-	// 规划事件（规划 v2）：某步完成时网关发的异步回调事件（session_id、
-	// step_no、回执摘要、事实清单摘要）；串行调度器凭它叫醒前置。
-	DispatchEventPlanStepCallback = "plan_step_callback"
+	DispatchEventWatchdogTimeout = "watchdog_timeout"
 )
 
 // RecordDispatchEvent 写一行派单预算事件。失败返回错误，不许静默吞掉。
@@ -912,25 +735,22 @@ func (l *Ledger) RecordDispatchEvent(e DispatchEvent) (int64, error) {
 	return id, nil
 }
 
-// ListDispatchEvents 按任务号读派单预算事件（审计与测试用，按 id 升序）。
-func (l *Ledger) ListDispatchEvents(taskID string) ([]DispatchEvent, error) {
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	rows, err := l.db.Query(`SELECT session_id, task_id, dispatch_id, kind, dispatch_est_tokens, detail
-		FROM dispatch_events WHERE task_id = ? ORDER BY id ASC`, taskID)
+// RequeueInbox 按行 id 把一行 RUNNING 行重排回 PENDING（水位超时自动重排 1 次）：
+// retry_count+1，调用方只对 retry_count==0 的行调本方法。
+func (l *Ledger) RequeueInbox(id int64) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	res, err := l.db.Exec(`UPDATE inbox_queue
+		SET status = 'PENDING', retry_count = retry_count + 1, updated_ts = ?
+		WHERE id = ? AND status = 'RUNNING' AND retry_count = 0`,
+		time.Now().UTC().Format(time.RFC3339), id)
 	if err != nil {
-		return nil, fmt.Errorf("ledger list dispatch events: %w", err)
+		return fmt.Errorf("ledger inbox requeue: %w", err)
 	}
-	defer rows.Close()
-	var out []DispatchEvent
-	for rows.Next() {
-		var e DispatchEvent
-		if err := rows.Scan(&e.SessionID, &e.TaskID, &e.DispatchID, &e.Kind, &e.DispatchEstTokens, &e.Detail); err != nil {
-			return nil, fmt.Errorf("ledger scan dispatch event: %w", err)
-		}
-		out = append(out, e)
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("ledger inbox requeue: id %d 不是可重排的 RUNNING 行", id)
 	}
-	return out, rows.Err()
+	return nil
 }
 
 // ---- Stage 边界落盘（第 14 步 B-06）----
@@ -956,9 +776,8 @@ func (l *Ledger) RecordStage(r StageRecord) (int64, error) {
 	}
 	res, err := l.db.Exec(`INSERT INTO execution_ledger
 		(ts, session_id, task_id, tool_id, command, exit_code, stdout_tail, err_head,
-		 duration_ms, status, advisor_verdict, advisor_retry_count, advisor_note,
-		 stage_no, artifact_path)
-		VALUES (?, ?, ?, ?, ?, 0, '', '', 0, 'success', 'NONE', 0, '', ?, ?)`,
+		 duration_ms, status, stage_no, artifact_path)
+		VALUES (?, ?, ?, ?, ?, 0, '', '', 0, 'success', ?, ?)`,
 		time.Now().UTC().Format(time.RFC3339), r.SessionID, r.TaskID, r.ToolID,
 		cmd, r.StageNo, r.ArtifactPath)
 	if err != nil {
@@ -1134,7 +953,7 @@ func (l *Ledger) RecordPlanRun(p PlanRun) (int64, error) {
 		(plan_id, task_id, task_text, steps, plan_json, verdict,
 		 revise_rounds, estimated_cost_milli, created_ts)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		p.PlanID, p.TaskID, truncateRunes(p.TaskText, 5000), p.Steps,
+		p.PlanID, p.TaskID, truncateRunes(p.TaskText, 2000), p.Steps,
 		p.PlanJSON, p.Verdict, p.ReviseRounds, p.EstimatedCostMilli,
 		time.Now().UTC().Format(time.RFC3339))
 	if err != nil {
@@ -1196,8 +1015,6 @@ type SignalSample struct {
 type SignalCounts struct {
 	ExecFailures              map[string]int // 执行失败（真跑失败，command 不以 probe 开头）
 	ProbeFailures             map[string]int // 探针失败（command 以 probe 开头）
-	AdvisorHalts              map[string]int // 监工 HALT
-	AdvisorConcerns           map[string]int // 监工 CONCERN
 	TriageMisfires            map[string]int // 分诊错选代理：Tier-1 挑了工具、执行随后失败（按任务去重）
 	ExpenseTodayMilli         int64          // 当日费用（毫分）
 	ExpensePrior7DayMeanMilli int64          // 前 7 日均费用（毫分，缺数据的天按 0 算）
@@ -1209,12 +1026,10 @@ type SignalCounts struct {
 
 // signalKind 是问题签名的种类前缀。
 const (
-	SigExecFail       = "exec_fail"
-	SigProbeFail      = "probe_fail"
-	SigAdvisorHalt    = "advisor_halt"
-	SigAdvisorConcern = "advisor_concern"
-	SigTriageMisfire  = "triage_misfire"
-	SigExpenseSpike   = "expense_spike"
+	SigExecFail      = "exec_fail"
+	SigProbeFail     = "probe_fail"
+	SigTriageMisfire = "triage_misfire"
+	SigExpenseSpike  = "expense_spike"
 )
 
 // Signature 拼一条问题签名：exec_fail:cap-x；费用突增没有 tool_id，
@@ -1229,7 +1044,7 @@ func Signature(kind, toolID string) string {
 // TotalSignals 是信号总数（各计数之和；费用突增算 1）。
 func (s SignalCounts) TotalSignals() int {
 	n := 0
-	for _, m := range []map[string]int{s.ExecFailures, s.ProbeFailures, s.AdvisorHalts, s.AdvisorConcerns, s.TriageMisfires} {
+	for _, m := range []map[string]int{s.ExecFailures, s.ProbeFailures, s.TriageMisfires} {
 		for _, c := range m {
 			n += c
 		}
@@ -1259,10 +1074,6 @@ func (s SignalCounts) CountFor(signature string) (int, bool) {
 		m = s.ExecFailures
 	case SigProbeFail:
 		m = s.ProbeFailures
-	case SigAdvisorHalt:
-		m = s.AdvisorHalts
-	case SigAdvisorConcern:
-		m = s.AdvisorConcerns
 	case SigTriageMisfire:
 		m = s.TriageMisfires
 	default:
@@ -1280,11 +1091,9 @@ func (l *Ledger) AggregateSignals(days int) (SignalCounts, error) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	out := SignalCounts{
-		ExecFailures:    map[string]int{},
-		ProbeFailures:   map[string]int{},
-		AdvisorHalts:    map[string]int{},
-		AdvisorConcerns: map[string]int{},
-		TriageMisfires:  map[string]int{},
+		ExecFailures:   map[string]int{},
+		ProbeFailures:  map[string]int{},
+		TriageMisfires: map[string]int{},
 	}
 	if days < 1 {
 		days = 1
@@ -1299,8 +1108,6 @@ func (l *Ledger) AggregateSignals(days int) (SignalCounts, error) {
 	}{
 		{out.ExecFailures, `status='failure' AND command NOT LIKE 'probe %'`},
 		{out.ProbeFailures, `status='failure' AND command LIKE 'probe %'`},
-		{out.AdvisorHalts, `advisor_verdict='HALT'`},
-		{out.AdvisorConcerns, `advisor_verdict='CONCERN'`},
 	}
 	for _, q := range queries {
 		rows, err := l.db.Query(fmt.Sprintf(`SELECT tool_id, COUNT(*) FROM execution_ledger
@@ -1424,175 +1231,12 @@ func (l *Ledger) SummarizeExpenseByTask(taskID string) (ExpenseSummary, error) {
 	return s, nil
 }
 
-// RecallRecord 是一次召回的记账行（v2.1 第七节召回账本，线 B 第一阶段）。
-// Candidates 是按分排序的候选（每项 "source=score"，前 40）；
-// LexicalRank / SemanticRank 是词法 / 语义两路的原始名次（source 列表），
-// 调用方没有分路信息时留空；Delivered 是最终交付卡片的 source 列表。
-type RecallRecord struct {
-	SessionID    string
-	TaskID       string
-	Query        string
-	Candidates   []string
-	LexicalRank  []string
-	SemanticRank []string
-	Delivered    []string
-	TokensEst    int64 // 交付卡片合计 token 估算（EstimateTokens 口径）
-	LatencyMs    int64
-}
-
-// RecordRecall 写一行召回账。写入前查询、候选、名次、交付卡片全部过
-// 脱敏中间件（节点 3），账本里绝不出现凭证原文；长字段按字符截断，
-// 不劈开汉字。失败返回错误（调用方自行决定是否阻塞；生产热路径只记日志）。
-func (l *Ledger) RecordRecall(r RecallRecord) (int64, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	join := func(items []string, n int) string {
-		return sanitize.Sanitize(truncateRunes(strings.Join(items, ","), n))
-	}
-	res, err := l.db.Exec(`INSERT INTO recall_log
-		(ts, session_id, task_id, query, candidates, lexical_rank, semantic_rank,
-		 delivered, tokens_est, latency_ms, hits)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		time.Now().UTC().Format(time.RFC3339), r.SessionID, r.TaskID,
-		sanitize.Sanitize(truncateRunes(r.Query, 2000)),
-		join(r.Candidates, 8000), join(r.LexicalRank, 4000), join(r.SemanticRank, 4000),
-		join(r.Delivered, 4000), r.TokensEst, r.LatencyMs, len(r.Candidates))
-	if err != nil {
-		return 0, fmt.Errorf("ledger insert recall_log: %w", err)
-	}
-	return res.LastInsertId()
-}
-
-// RecallLogRow 是 recall_log 的一行回读（测试与自查用）。
-type RecallLogRow struct {
-	ID         int64
-	TaskID     string
-	Query      string
-	Candidates string
-	Delivered  string
-	TokensEst  int64
-	LatencyMs  int64
-	Hits       int
-}
-
-// ListRecallByTask 按 task_id 读召回账行（最新在前，最多 limit 行）。
-func (l *Ledger) ListRecallByTask(taskID string, limit int) ([]RecallLogRow, error) {
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	rows, err := l.db.Query(`SELECT id, task_id, query, candidates, delivered,
-		tokens_est, latency_ms, hits FROM recall_log WHERE task_id = ?
-		ORDER BY id DESC LIMIT ?`, taskID, limit)
-	if err != nil {
-		return nil, fmt.Errorf("ledger list recall by task: %w", err)
-	}
-	defer rows.Close()
-	var out []RecallLogRow
-	for rows.Next() {
-		var r RecallLogRow
-		if err := rows.Scan(&r.ID, &r.TaskID, &r.Query, &r.Candidates, &r.Delivered,
-			&r.TokensEst, &r.LatencyMs, &r.Hits); err != nil {
-			return nil, fmt.Errorf("ledger scan recall: %w", err)
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
-}
-
-// PatrolRecord 是一次巡检的记账行（v2.1 §6 巡检账本，线 B 第二阶段）。
-// Detail 是巡检的细节行（\n 拼接，只含路径与计数，不含文件内容）。
-type PatrolRecord struct {
-	SessionID         string
-	TaskID            string
-	Full              bool
-	Scanned           int
-	New               int
-	Modified          int
-	Renamed           int
-	Deleted           int
-	StaleMarked       int
-	PendingMarked     int
-	SkippedGenerating int
-	SecretFiles       int
-	SecretHits        int
-	Detail            string
-}
-
-// RecordPatrol 写一行巡检账。写入前细节过脱敏中间件（节点 3），
-// 账本里绝不出现凭证原文；长字段按字符截断，不劈开汉字。
-// 失败返回错误（调用方自行决定是否阻塞；生产巡检只记日志）。
-func (l *Ledger) RecordPatrol(r PatrolRecord) (int64, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	full := 0
-	if r.Full {
-		full = 1
-	}
-	res, err := l.db.Exec(`INSERT INTO patrol_log
-		(ts, session_id, task_id, full, scanned, new_count, modified, renamed,
-		 deleted, stale_marked, pending_marked, skipped_generating,
-		 secret_files, secret_hits, detail)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		time.Now().UTC().Format(time.RFC3339), r.SessionID, r.TaskID, full,
-		r.Scanned, r.New, r.Modified, r.Renamed, r.Deleted,
-		r.StaleMarked, r.PendingMarked, r.SkippedGenerating,
-		r.SecretFiles, r.SecretHits,
-		sanitize.Sanitize(truncateRunes(r.Detail, 8000)))
-	if err != nil {
-		return 0, fmt.Errorf("ledger insert patrol_log: %w", err)
-	}
-	return res.LastInsertId()
-}
-
-// PatrolLogRow 是 patrol_log 的一行回读（测试与自查用）。
-type PatrolLogRow struct {
-	ID                int64
-	TaskID            string
-	Full              bool
-	Scanned           int
-	New               int
-	Modified          int
-	Renamed           int
-	Deleted           int
-	StaleMarked       int
-	PendingMarked     int
-	SkippedGenerating int
-	SecretFiles       int
-	SecretHits        int
-}
-
-// ListPatrolByTask 按 task_id 读巡检账行（最新在前，最多 limit 行）。
-func (l *Ledger) ListPatrolByTask(taskID string, limit int) ([]PatrolLogRow, error) {
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	rows, err := l.db.Query(`SELECT id, task_id, full, scanned, new_count,
-		modified, renamed, deleted, stale_marked, pending_marked,
-		skipped_generating, secret_files, secret_hits FROM patrol_log
-		WHERE task_id = ? ORDER BY id DESC LIMIT ?`, taskID, limit)
-	if err != nil {
-		return nil, fmt.Errorf("ledger list patrol by task: %w", err)
-	}
-	defer rows.Close()
-	var out []PatrolLogRow
-	for rows.Next() {
-		var r PatrolLogRow
-		var full int
-		if err := rows.Scan(&r.ID, &r.TaskID, &full, &r.Scanned, &r.New,
-			&r.Modified, &r.Renamed, &r.Deleted, &r.StaleMarked, &r.PendingMarked,
-			&r.SkippedGenerating, &r.SecretFiles, &r.SecretHits); err != nil {
-			return nil, fmt.Errorf("ledger scan patrol: %w", err)
-		}
-		r.Full = full != 0
-		out = append(out, r)
-	}
-	return out, rows.Err()
-}
-
 // ListExpenseByTask 按 task_id 读费用行（最新在前，最多 limit 行；
 // 自查费用 task_id 格式测试用）。
 func (l *Ledger) ListExpenseByTask(taskID string, limit int) ([]ExpenseRecord, error) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
-	rows, err := l.db.Query(`SELECT session_id, task_id, model, role, prompt_tokens,
+	rows, err := l.db.Query(`SELECT session_id, task_id, model, prompt_tokens,
 		cache_hit_tokens, cache_miss_tokens, completion_tokens, cost_cny_milli
 		FROM expense_ledger WHERE task_id = ? ORDER BY id DESC LIMIT ?`, taskID, limit)
 	if err != nil {
@@ -1602,7 +1246,7 @@ func (l *Ledger) ListExpenseByTask(taskID string, limit int) ([]ExpenseRecord, e
 	var out []ExpenseRecord
 	for rows.Next() {
 		var r ExpenseRecord
-		if err := rows.Scan(&r.SessionID, &r.TaskID, &r.Model, &r.Role, &r.PromptTokens,
+		if err := rows.Scan(&r.SessionID, &r.TaskID, &r.Model, &r.PromptTokens,
 			&r.CacheHitTokens, &r.CacheMissTokens, &r.CompletionTokens,
 			&r.CostCNYMilli); err != nil {
 			return nil, fmt.Errorf("ledger scan expense by task: %w", err)

@@ -158,7 +158,7 @@ func (s *Store) WriteBlueprint(bp *Blueprint) error {
 		[]byte(bp.RenderMarkdown()), 0o600)
 }
 
-// ReadBlueprint 读蓝图文件（只读 Markdown 原文，供监工审阅）。
+// ReadBlueprint 读蓝图文件（只读 Markdown 原文）。
 func (s *Store) ReadBlueprint(gapID string) (string, error) {
 	b, err := os.ReadFile(filepath.Join(s.BlueprintsDir(), gapID+".md"))
 	if err != nil {

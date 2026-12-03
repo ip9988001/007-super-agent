@@ -17,7 +17,7 @@ func writeEnv(t *testing.T, content string) string {
 }
 
 func TestLoadOverridesAndDefaults(t *testing.T) {
-	p := writeEnv(t, "# 注释行\nWORKER_MODEL=deepseek-chat\nADVISOR_MODE=ECONOMY\nSECRET_KEY=do-not-log-this-value\n")
+	p := writeEnv(t, "# 注释行\nWORKER_MODEL=deepseek-chat\nSECRET_KEY=do-not-log-this-value\n")
 	t.Setenv("SUPER_AGENT_ENV", p)
 	cfg, err := Load()
 	if err != nil {
@@ -26,26 +26,11 @@ func TestLoadOverridesAndDefaults(t *testing.T) {
 	if cfg.WorkerModel != "deepseek-chat" {
 		t.Fatalf("WorkerModel = %q", cfg.WorkerModel)
 	}
-	if cfg.AdvisorMode != AdvisorEconomy {
-		t.Fatalf("AdvisorMode = %q", cfg.AdvisorMode)
-	}
 	// 缺失的键走默认值，且 Missing 里只有键名。
-	if cfg.AdvisorModel != "deepseek-reasoner" {
-		t.Fatalf("AdvisorModel default = %q", cfg.AdvisorModel)
-	}
 	for _, m := range cfg.Missing {
 		if strings.Contains(m, "do-not-log-this-value") {
 			t.Fatalf("secret value leaked into Missing: %q", m)
 		}
-	}
-	found := false
-	for _, m := range cfg.Missing {
-		if m == "ADVISOR_MODEL" {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("Missing should contain ADVISOR_MODEL, got %v", cfg.Missing)
 	}
 }
 
@@ -56,23 +41,11 @@ func TestLoadNoFileAllDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.WorkerModel != "deepseek-flash" || cfg.AdvisorMode != AdvisorStandard {
+	if cfg.WorkerModel != "deepseek-flash" {
 		t.Fatalf("defaults wrong: %+v", cfg)
 	}
 	if len(cfg.Missing) == 0 {
 		t.Fatalf("Missing should list defaulted keys")
-	}
-}
-
-func TestLoadInvalidAdvisorModeFallsBack(t *testing.T) {
-	p := writeEnv(t, "ADVISOR_MODE=BOGUS\n")
-	t.Setenv("SUPER_AGENT_ENV", p)
-	cfg, err := Load()
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	if cfg.AdvisorMode != AdvisorStandard {
-		t.Fatalf("AdvisorMode = %q, want STANDARD fallback", cfg.AdvisorMode)
 	}
 }
 

@@ -23,7 +23,7 @@ func main() {
 	for _, r := range res {
 		fmt.Printf("  %s len=%d\n", r.Source, len([]rune(r.Text)))
 	}
-	sum, rolled, err := st.Rollover(210000, text)
+	sum, rolled, err := st.Rollover(310000, text)
 	fmt.Println("rollover:", rolled, "summary runes:", len([]rune(sum)), "err:", err)
 	chain, _ := st.ListCarryover()
 	fmt.Println("carryover chain:", len(chain))

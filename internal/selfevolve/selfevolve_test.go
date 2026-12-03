@@ -48,20 +48,6 @@ func seedProbeFail(t *testing.T, led *ledger.Ledger, toolID string, n int) {
 	}
 }
 
-// seedAdvisorVerdict 种 n 条某监工 verdict 的执行行。
-func seedAdvisorVerdict(t *testing.T, led *ledger.Ledger, toolID, verdict string, n int) {
-	t.Helper()
-	for i := 0; i < n; i++ {
-		if _, err := led.RecordExecution(ledger.ExecutionRecord{
-			SessionID: "s1", TaskID: fmt.Sprintf("seed-adv-%s-%d", toolID, i),
-			ToolID: toolID, Command: toolID, ExitCode: 0,
-			Status: "success", AdvisorVerdict: verdict, AdvisorNote: "seed " + verdict,
-		}); err != nil {
-			t.Fatalf("seed advisor: %v", err)
-		}
-	}
-}
-
 // stubReview 是桩模型调用：模拟 llm 客户端——先按 taskID 写一行费用
 // （model deepseek-flash，7 毫分），再回固定 JSON。
 func stubReview(t *testing.T, led *ledger.Ledger, reply string) ReviewFunc {
@@ -181,7 +167,6 @@ func TestProposalWriteAndStatusFlow(t *testing.T) {
 	reply := `{"lessons":["修路要先验","宪法不能动"],"proposals":[
 {"signature":"exec_fail:cap-ops-true","kind":"registry_entrypoint_fix","tool_id":"cap-ops-true","new_entry_point":"true","text":"把入口改为 true"},
 {"signature":"probe_fail:cap-ops-true","kind":"constitution","text":"宪法加一条探针口径"},
-{"signature":"advisor_halt:cap-ops-true","kind":"triage_prompt","text":"分诊提示词加一条"},
 {"signature":"exec_fail:cap-ops-git","kind":"registry_entrypoint_fix","tool_id":"cap-ops-git","new_entry_point":"true","text":"低于阈值应被丢弃"},
 {"signature":"exec_fail:cap-ops-nope","kind":"registry_verified","tool_id":"cap-ops-nope","text":"不在信号里应被丢弃"}
 ]}`
@@ -190,7 +175,6 @@ func TestProposalWriteAndStatusFlow(t *testing.T) {
 
 	seedExecFail(t, led, "cap-ops-true", 3)
 	seedProbeFail(t, led, "cap-ops-true", 3)
-	seedAdvisorVerdict(t, led, "cap-ops-true", "HALT", 3)
 	seedExecFail(t, led, "cap-ops-git", 2) // 低于阈值
 
 	// 记下重建前的 registry.json（重建与自查都不许改它）。
@@ -202,16 +186,16 @@ func TestProposalWriteAndStatusFlow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReviewDaily: %v", err)
 	}
-	if res.Proposals != 3 || res.Applied != 1 || res.Pending != 2 || res.Rejected != 0 {
-		t.Fatalf("proposals=%d applied=%d pending=%d rejected=%d, want 3/1/2/0",
+	if res.Proposals != 2 || res.Applied != 1 || res.Pending != 1 || res.Rejected != 0 {
+		t.Fatalf("proposals=%d applied=%d pending=%d rejected=%d, want 2/1/1/0",
 			res.Proposals, res.Applied, res.Pending, res.Rejected)
 	}
 	props, err := led.ListProposals("", 10)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(props) != 3 {
-		t.Fatalf("提议表 %d 行， want 3", len(props))
+	if len(props) != 2 {
+		t.Fatalf("提议表 %d 行， want 2", len(props))
 	}
 	bySig := map[string]ledger.Proposal{}
 	for _, p := range props {
@@ -222,9 +206,6 @@ func TestProposalWriteAndStatusFlow(t *testing.T) {
 	}
 	if bySig["probe_fail:cap-ops-true"].Status != ledger.ProposalPending {
 		t.Errorf("宪法提议状态 = %q, want pending", bySig["probe_fail:cap-ops-true"].Status)
-	}
-	if bySig["advisor_halt:cap-ops-true"].Status != ledger.ProposalPending {
-		t.Errorf("分诊提议状态 = %q, want pending", bySig["advisor_halt:cap-ops-true"].Status)
 	}
 	if _, ok := bySig["exec_fail:cap-ops-git"]; ok {
 		t.Error("低于阈值的提议不应入库")
@@ -465,8 +446,6 @@ func TestAggregateSignals(t *testing.T) {
 
 	seedExecFail(t, led, "cap-a", 2)
 	seedProbeFail(t, led, "cap-a", 1)
-	seedAdvisorVerdict(t, led, "cap-b", "HALT", 1)
-	seedAdvisorVerdict(t, led, "cap-b", "CONCERN", 1)
 	// 分诊错选代理：Tier-1 挑了 cap-c，同一任务执行失败。
 	if _, err := led.RecordTriage(ledger.TriageRecord{
 		SessionID: "s1", TaskID: "misfire-task", Route: "TOOL", Tier: 1, ToolID: "cap-c",
@@ -516,9 +495,6 @@ func TestAggregateSignals(t *testing.T) {
 	}
 	if sig.ProbeFailures["cap-a"] != 1 {
 		t.Errorf("ProbeFailures cap-a = %d, want 1", sig.ProbeFailures["cap-a"])
-	}
-	if sig.AdvisorHalts["cap-b"] != 1 || sig.AdvisorConcerns["cap-b"] != 1 {
-		t.Errorf("HALT/CONCERN cap-b = %d/%d, want 1/1", sig.AdvisorHalts["cap-b"], sig.AdvisorConcerns["cap-b"])
 	}
 	if sig.TriageMisfires["cap-c"] != 1 {
 		t.Errorf("TriageMisfires cap-c = %d, want 1", sig.TriageMisfires["cap-c"])

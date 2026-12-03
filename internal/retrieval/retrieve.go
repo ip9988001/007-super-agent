@@ -158,7 +158,7 @@ func (c *Client) Retrieve(ctx context.Context, in GapInput) (*Trace, error) {
 	defer func() { c.coverageJudge = nil; c.coverageTaskText = "" }()
 
 	// 第零层：强制全查。命中即停，不做外部搜索；
-	// 未命中也把检查摘要写进留痕（监工要核验“确实查过”）。
+	// 未命中也把检查摘要写进留痕。
 	// LocalCheck 本身是模型驱动的（锻造侧注入）；它返回 error 时
 	// 直接失败（预算耗尽等要向上传，不静默走外部搜索）。
 	if in.LocalCheck != nil {

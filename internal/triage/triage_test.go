@@ -136,7 +136,7 @@ func TestTier0PrefixHit(t *testing.T) {
 func TestBuildTriagePrompt(t *testing.T) {
 	rg := loadReg(t)
 	p := BuildTriagePrompt(rg, "帮我查一下今天天气怎么样")
-	for _, want := range []string{"DIRECT|TOOL|META|AGENT", `{"route"`, "帮我查一下今天天气怎么样"} {
+	for _, want := range []string{"DIRECT|TOOL|AGENT", `{"route"`, "帮我查一下今天天气怎么样"} {
 		if !strings.Contains(p, want) {
 			t.Errorf("prompt missing %q", want)
 		}
@@ -190,13 +190,13 @@ func TestFrozenListDeterministic(t *testing.T) {
 			lines++
 		}
 	}
-	if lines != 50 { // 94 条总账：10 条 available:false 不进清单
-		// （bili/playbooks/llmtrim/link-selftest + 2 个旧锻造工具
-		// + 4 个新 forge 工具；tvly 在 live 里已翻为可用，不再扣）；
-		// 35 条知识条目（doc/sop/tool/mcp/data）不可执行、也不进清单；
-		// 清单只剩 42 cli + 8 service = 50 条可执行工具
+	if lines != 47 { // 84 条总账：6 条 available:false 不进清单
+		// （bili/tvly/lean-ctx/llmtrim 4 条 cli + link-selftest 1 条
+		// service + playbooks 1 条 doc）；32 条知识条目
+		// （doc/sop/tool/mcp/data）不可执行、也不进清单；
+		// 清单只剩 39 cli + 8 service = 47 条可执行工具
 		// （清单行含 cap-/ext-/skill- 三种前缀，不能只数 "- cap-"）
-		t.Errorf("frozen tool list lines = %d, want 50", lines)
+		t.Errorf("frozen tool list lines = %d, want 47", lines)
 	}
 	// 冻结前缀 + 尾部分开发送：天气问题走 DIRECT（清单里没有天气工具，
 	// 模型不许编 tool_id；这里用桩模拟模型回 DIRECT，验证链路本身）。
@@ -216,7 +216,6 @@ func TestParseTriageReply(t *testing.T) {
 		tool  string
 	}{
 		{`{"route":"DIRECT","tool_id":"","reason":"常识问答"}`, RouteDirect, ""},
-		{`{"route":"META","tool_id":"","reason":"改自身配置"}`, RouteMeta, ""},
 		{`{"route":"TOOL","tool_id":"cap-code-semgrep","reason":"要审计"}`, RouteTool, "cap-code-semgrep"},
 		{`{"route":"AGENT","tool_id":"","reason":"多步任务走主循环"}`, RouteAgent, ""},
 		{"前面多一句废话\n" + `{"route":"DIRECT","tool_id":"","reason":"x"}` + "\n后面也有一句", RouteDirect, ""},
@@ -229,6 +228,7 @@ func TestParseTriageReply(t *testing.T) {
 	}
 	invalid := []string{
 		`{"route":"MAYBE","tool_id":"","reason":"x"}`,                    // 非法 route
+		`{"route":"META","tool_id":"","reason":"改自身配置"}`,                 // META 已删：进 default 报 ErrInvalidReply
 		`{"route":"TOOL","tool_id":"","reason":"x"}`,                     // TOOL 无 tool_id
 		`{"route":"TOOL","tool_id":"no-such-tool","reason":"x"}`,         // tool_id 不存在
 		`{"route":"TOOL","tool_id":"cap-memory-playbooks","reason":"x"}`, // available:false
@@ -260,6 +260,20 @@ func TestResolveTool(t *testing.T) {
 	}
 	if _, _, err := ResolveTool(rg, "cap-memory-playbooks"); !errors.Is(err, ErrToolNotAllowed) {
 		t.Errorf("ResolveTool(cap-memory-playbooks) err = %v, want ErrToolNotAllowed", err)
+	}
+}
+
+// G4-20 号：知识条目（available:true 也不行）进 ResolveTool 直接拒绝，
+// 不再往下走探针、L1/L2/L3；可执行工具照常通过。
+func TestResolveToolRejectsKnowledgeTools(t *testing.T) {
+	rg := loadReg(t)
+	for _, id := range []string{"cap-memory-recall-memory", "cap-seo-design-md", "cap-seo-llms-txt"} {
+		if _, _, err := ResolveTool(rg, id); !errors.Is(err, ErrToolNotAllowed) {
+			t.Errorf("ResolveTool(%s) err = %v, want ErrToolNotAllowed", id, err)
+		}
+	}
+	if _, _, err := ResolveTool(rg, "cap-code-semgrep"); err != nil {
+		t.Errorf("ResolveTool(cap-code-semgrep) = %v, want nil", err)
 	}
 }
 

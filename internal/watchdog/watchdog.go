@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"log"
 	"strings"
-	"sync"
 	"time"
 
 	"007-super-agent/internal/ledger"
@@ -58,9 +57,6 @@ type Watchdog struct {
 	// 精炼循环；失败只记日志。重建只嵌新增/改动过的文档，日常只有
 	// 几篇，几秒完成。
 	semanticHook func(ctx context.Context) error
-	// patrolMu 是增量巡检与全量巡检共用的进程内互斥锁（线 B 修复轮）：
-	// 全量巡检持有锁时，增量巡检 TryLock 失败直接跳过，不排队。
-	patrolMu sync.Mutex
 }
 
 // SetBackupHook 接入精炼成功后的记忆备份钩子（第 15 步）。
@@ -123,7 +119,7 @@ var sopMarkers = []string{"输入", "步骤", "验收"}
 
 // CheckRegistry 体检总账：逐条核对真身（entry_point 存在、探针通过、
 // L3 的 SOP 三要素齐全）。坏条目只写一行汇总回执进 execution_ledger
-// （checked/ok/broken 数 + 前 5 个坏条目名），明细只记日志——
+// （checked/ok/broken 数 + 全部坏条目名），明细只记日志——
 // 逐条写 failure 会淹没账本（一次启动曾写 66 行）。不删总账、不改总账。
 // 记账失败会汇总进返回的错误。
 func (w *Watchdog) CheckRegistry(dataDir string) (CheckResult, error) {
@@ -170,21 +166,18 @@ func (w *Watchdog) CheckRegistry(dataDir string) (CheckResult, error) {
 }
 
 // recordCheckSummary 只写一行体检汇总回执：checked/ok/broken 数 +
-// 前 5 个坏条目名。有坏条目时状态 failure，否则 success。
+// 全部坏条目名（逗号分隔，不截断、不加“等 N 条”后缀；总数仍在
+// broken=%d 里）。有坏条目时状态 failure，否则 success。
+// 注意：账本层 RecordExecution 会把 ErrHead 截到 600 字（ledger.go），
+// 坏条目极多时汇总行仍会被截断，计数 checked/ok/broken 始终准确。
 func (w *Watchdog) recordCheckSummary(res CheckResult) error {
-	names := make([]string, 0, 5)
-	for i, b := range res.Broken {
-		if i >= 5 {
-			break
-		}
+	names := make([]string, 0, len(res.Broken))
+	for _, b := range res.Broken {
 		names = append(names, b.ToolID)
 	}
 	broken := "none"
 	if len(names) > 0 {
 		broken = strings.Join(names, ", ")
-		if len(res.Broken) > 5 {
-			broken += fmt.Sprintf(" 等 %d 条", len(res.Broken))
-		}
 	}
 	status := "success"
 	exitCode := 0
@@ -224,20 +217,10 @@ type Savings struct {
 	WarnReason          string  // 告警原因（Warn 为真时非空）
 }
 
-// DailySavings 按账本算当日（UTC）省 token 核算。只读 ledger.db，不写。
+// DailySavings 按账本算当日省 token 核算。只读 ledger.db，不写。
 // 净省为负时 Warn 为真，由调用方决定是否告警。
 func (w *Watchdog) DailySavings() (Savings, error) {
-	return w.DailySavingsFor(time.Now().UTC().Format("2006-01-02"))
-}
-
-// DailySavingsFor 按账本算指定 UTC 日期（YYYY-MM-DD）的省 token 核算。
-// 只读 ledger.db，不写。日期格式非法时报错。
-// 09:00 定时用它算前一天的完整账；DailySavings() 是算当天的快捷入口。
-func (w *Watchdog) DailySavingsFor(date string) (Savings, error) {
 	var sv Savings
-	if _, err := time.Parse("2006-01-02", date); err != nil {
-		return sv, fmt.Errorf("watchdog: 日期格式非法 %q: %w", date, err)
-	}
 	if strings.TrimSpace(w.dbPath) == "" {
 		return sv, errors.New("watchdog: 未指定 ledger.db 路径")
 	}
@@ -246,30 +229,25 @@ func (w *Watchdog) DailySavingsFor(date string) (Savings, error) {
 		return sv, fmt.Errorf("watchdog: open ledger.db: %w", err)
 	}
 	defer db.Close()
-	// 只读连接：journal_mode/synchronous 是写侧设置，对 mode=ro 无意义；
-	// busy_timeout 照样设，读遇到写锁时等 5 秒而不是立刻报 database is locked。
-	if _, err := db.Exec(`PRAGMA busy_timeout=5000`); err != nil {
-		return sv, fmt.Errorf("watchdog: pragma busy_timeout: %w", err)
-	}
-	sv.Date = date
-	day := `date(ts) = '` + date + `'`
+	sv.Date = time.Now().UTC().Format("2006-01-02")
+	today := `date(ts) = date('now')`
 	if err := db.QueryRow(`SELECT COUNT(*),
 		COALESCE(SUM(CASE WHEN tier = 0 THEN 1 ELSE 0 END), 0),
 		COALESCE(SUM(tokens_in), 0), COALESCE(SUM(tokens_out), 0)
-		FROM triage_metrics WHERE `+day).Scan(
+		FROM triage_metrics WHERE `+today).Scan(
 		&sv.TriageCount, &sv.Tier0Count, &sv.TriageTokensIn, &sv.TriageTokensOut); err != nil {
 		return sv, fmt.Errorf("watchdog: summarize triage_metrics: %w", err)
 	}
 	if err := db.QueryRow(`SELECT COALESCE(SUM(tokens_injected), 0),
 		COALESCE(SUM(tokens_saved_vs_full), 0)
-		FROM index_metrics WHERE `+day).Scan(
+		FROM index_metrics WHERE `+today).Scan(
 		&sv.IndexInjected, &sv.IndexSaved); err != nil {
 		return sv, fmt.Errorf("watchdog: summarize index_metrics: %w", err)
 	}
 	if err := db.QueryRow(`SELECT COUNT(*),
 		COALESCE(SUM(prompt_tokens + completion_tokens), 0),
 		COALESCE(SUM(cost_cny_milli), 0)
-		FROM expense_ledger WHERE `+day).Scan(
+		FROM expense_ledger WHERE `+today).Scan(
 		&sv.ExpenseCalls, &sv.ExpenseTokens, &sv.CostCNYMilli); err != nil {
 		return sv, fmt.Errorf("watchdog: summarize expense_ledger: %w", err)
 	}

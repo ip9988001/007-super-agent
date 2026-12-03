@@ -1,11 +1,13 @@
 package llm
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -56,7 +58,7 @@ func TestZoneOrder(t *testing.T) {
 		},
 		Tail: "C-本次原话",
 	})
-	want := []string{"A-宪法摘要+L1", "换页摘要（上轮会话压缩，200K 换页链）：\nA2-换页摘要", "B-旧问", "B-旧答", "C-本次原话"}
+	want := []string{"A-宪法摘要+L1", "换页摘要（上轮会话压缩，300K 换页链）：\nA2-换页摘要", "B-旧问", "B-旧答", "C-本次原话"}
 	if len(msgs) != len(want) {
 		t.Fatalf("got %d messages, want %d: %+v", len(msgs), len(want), msgs)
 	}
@@ -266,7 +268,7 @@ func TestBuildArgv(t *testing.T) {
 	}
 }
 
-// TestCostMilliForModel：监工模型 deepseek-reasoner 是已退役旧别名，
+// TestCostMilliForModel：deepseek-reasoner 是已退役旧别名，
 // 按官方定价页重定向到 V4.1 Flash、按 Flash 价计费；V4 Pro 另有价表。
 func TestCostMilliForModel(t *testing.T) {
 	// reasoner 与 flash 同价：100 万命中 = 20 毫分。
@@ -332,6 +334,126 @@ func TestTriageCallZonesAndTask(t *testing.T) {
 		t.Fatalf("expense calls = %d, want 1", sum.Calls)
 	}
 	// 费用行 task_id 必须是 t-real，不是 stale-task-id。
+	rows := queryExpenseTaskIDs(t, db)
+	if len(rows) != 1 || rows[0] != "t-real" {
+		t.Errorf("expense task_ids = %v, want [t-real]", rows)
+	}
+}
+
+// TestSummarizeCarryover：提示词放 A 区（冻结）、素材放 C 区；
+// 空素材不调模型、空回复算错、摘要硬顶 6000 字。
+func TestSummarizeCarryover(t *testing.T) {
+	var gotMsgs []Message
+	var gotModel string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []Message `json:"messages"`
+			Model    string    `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		gotMsgs = req.Messages
+		gotModel = req.Model
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(chatOKBody("①目标：查 X\n②做到第 3 步", 100, 10, 5)))
+	}))
+	defer srv.Close()
+	db := t.TempDir() + "/ledger.db"
+	led, err := ledger.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ledger.Close(led)
+	c := New("deepseek-flash", "test-key")
+	c.BaseURL = srv.URL
+	c.Ledger = led
+	c.SessionID = "s1"
+	// 空素材：不调模型，直接报错。
+	if _, err := c.SummarizeCarryover(context.Background(), "t-sum", "  "); err == nil {
+		t.Fatalf("空素材应报错")
+	}
+	sum, err := c.SummarizeCarryover(context.Background(), "t-sum", "第 1 步查 X，第 2 步查 Y，第 3 步查 Z")
+	if err != nil {
+		t.Fatalf("SummarizeCarryover: %v", err)
+	}
+	if sum != "①目标：查 X\n②做到第 3 步" {
+		t.Fatalf("摘要 = %q", sum)
+	}
+	if gotModel != "deepseek-flash" {
+		t.Fatalf("摘要模型 = %q，翻新只能用 deepseek-flash", gotModel)
+	}
+	if len(gotMsgs) != 2 || gotMsgs[0].Role != "system" || !strings.Contains(gotMsgs[0].Content, "你是会话压缩器") ||
+		gotMsgs[1].Role != "user" || !strings.Contains(gotMsgs[1].Content, "查 X") {
+		t.Fatalf("messages = %+v，提示词应在 A 区、素材应在 C 区", gotMsgs)
+	}
+	// 费用按任务归属记账。
+	rows := queryExpenseTaskIDs(t, db)
+	if len(rows) != 1 || rows[0] != "t-sum" {
+		t.Errorf("expense task_ids = %v, want [t-sum]", rows)
+	}
+}
+
+// TestSummarizeCarryoverLive：真接口活测——提示词 + 模型 + 解析全链路通。
+// 只在 LIVE_LLM_TEST=1 时跑（烧一点真钱），平时跳过。
+func TestSummarizeCarryoverLive(t *testing.T) {
+	if os.Getenv("LIVE_LLM_TEST") != "1" {
+		t.Skip("LIVE_LLM_TEST != 1，跳过真接口活测")
+	}
+	key, ok := ResolveAPIKey()
+	if !ok {
+		t.Skip("找不到 DEEPSEEK_API_KEY，跳过真接口活测")
+	}
+	c := New("deepseek-flash", key)
+	material := "当前目标：核对三张卡的价格。第 1 步读了价目表，10GB 年卡 ¥218；第 2 步读了成本表，10GB 成本 ¥190；第 3 步还没跑。"
+	sum, err := c.SummarizeCarryover(context.Background(), "t-sum-live", material)
+	if err != nil {
+		t.Fatalf("真接口摘要失败: %v", err)
+	}
+	if strings.TrimSpace(sum) == "" {
+		t.Fatalf("真接口摘要为空")
+	}
+	if !strings.Contains(sum, "218") && !strings.Contains(sum, "10GB") {
+		t.Fatalf("真接口摘要丢了关键数字：%q", sum)
+	}
+	t.Logf("真接口摘要 %d 字：%.100s", len([]rune(sum)), sum)
+}
+
+// TestCallTaskCarryover：carryover 放 A2 区（system，第二条），
+// 费用按传入的 taskID 记账。
+func TestCallTaskCarryover(t *testing.T) {
+	var gotMsgs []Message
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []Message `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		gotMsgs = req.Messages
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(chatOKBody(`{"action":"answer","text":"好了"}`, 100, 10, 5)))
+	}))
+	defer srv.Close()
+	db := t.TempDir() + "/ledger.db"
+	led, err := ledger.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ledger.Close(led)
+	c := New("deepseek-flash", "test-key")
+	c.BaseURL = srv.URL
+	c.Ledger = led
+	c.SessionID = "s1"
+	c.TaskID = "stale-task-id" // 故意放一个旧值：费用行不许用它
+	reply, _, _, err := c.CallTaskCarryover("t-real", "FROZEN-HEAD", "接续摘要正文", "尾巴")
+	if err != nil {
+		t.Fatalf("CallTaskCarryover: %v", err)
+	}
+	if !strings.Contains(reply, "好了") {
+		t.Fatalf("reply = %q", reply)
+	}
+	if len(gotMsgs) != 3 || gotMsgs[0].Role != "system" || gotMsgs[0].Content != "FROZEN-HEAD" ||
+		gotMsgs[1].Role != "system" || !strings.HasPrefix(gotMsgs[1].Content, "换页摘要（上轮会话压缩，300K 换页链）：\n接续摘要正文") ||
+		gotMsgs[2].Role != "user" || gotMsgs[2].Content != "尾巴" {
+		t.Fatalf("messages = %+v, want [system frozen, system A2, user tail]", gotMsgs)
+	}
 	rows := queryExpenseTaskIDs(t, db)
 	if len(rows) != 1 || rows[0] != "t-real" {
 		t.Errorf("expense task_ids = %v, want [t-real]", rows)
@@ -410,141 +532,47 @@ func TestReviewSelfEvolve(t *testing.T) {
 	}
 }
 
-// TestCallTaskFullRoleRecordsRole（规划 v2）：按指定角色记账——
-// CallTaskFullRole 的费用行带 role；原客户端的 Role 不变（浅拷贝，
-// 并发任务各用各的拷贝，不串角色）。
-func TestCallTaskFullRoleRecordsRole(t *testing.T) {
-	srv := stubServer(t, http.StatusOK, chatOKBody("hello", 1000, 500, 200))
-	defer srv.Close()
-	db := t.TempDir() + "/ledger.db"
-	led, err := ledger.Open(db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ledger.Close(led)
-	c := New("deepseek-flash", "test-key")
-	c.BaseURL = srv.URL
-	c.Ledger = led
-	c.SessionID = "s1"
-	c.TaskID = "t1"
-	if c.Role != "" {
-		t.Fatalf("新建客户端 Role 应为空，得到 %q", c.Role)
-	}
-	if _, _, _, _, err := c.CallTaskFullRole("t1", "frozen", "tail", nil, nil, ledger.ExpenseRoleFrontJudge); err != nil {
-		t.Fatalf("CallTaskFullRole: %v", err)
-	}
-	// 原客户端的 Role 不变（withRole 是浅拷贝）。
-	if c.Role != "" {
-		t.Fatalf("CallTaskFullRole 后原客户端 Role 应仍为空，得到 %q", c.Role)
-	}
-	rows, err := led.ListExpenseByTask("t1", 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 1 {
-		t.Fatalf("费用行应为 1 行，得到 %d", len(rows))
-	}
-	if rows[0].Role != ledger.ExpenseRoleFrontJudge {
-		t.Fatalf("费用行 role=%q, want %q", rows[0].Role, ledger.ExpenseRoleFrontJudge)
-	}
-	// 再调一次 front_plan：两行各带各的 role，互不串。
-	if _, _, _, _, err := c.CallTaskFullRole("t1", "frozen", "tail", nil, nil, ledger.ExpenseRoleFrontPlan); err != nil {
-		t.Fatalf("CallTaskFullRole front_plan: %v", err)
-	}
-	if cost, err := led.TaskCostByRoles("t1", ledger.ExpenseRoleFrontJudge); err != nil || cost != rows[0].CostCNYMilli {
-		t.Fatalf("front_judge 费用=%d, want %d, err=%v", cost, rows[0].CostCNYMilli, err)
-	}
-	if cost, err := led.TaskCostByRoles("t1", ledger.ExpenseRoleFrontPlan, ledger.ExpenseRoleFrontJudge); err != nil || cost != 2*rows[0].CostCNYMilli {
-		t.Fatalf("front_plan+front_judge 费用=%d, want %d, err=%v", cost, 2*rows[0].CostCNYMilli, err)
+// G4-20 号：BuildArgv 直接拒绝知识条目（堵住绕过 ResolveTool 的路）。
+func TestBuildArgvRejectsKnowledgeTools(t *testing.T) {
+	reg := loadTestRegistry(t)
+	for _, id := range []string{"cap-memory-recall-memory", "cap-seo-design-md", "cap-seo-llms-txt"} {
+		if _, err := BuildArgv(reg, id, nil); err == nil {
+			t.Errorf("BuildArgv(%s) 应拒绝知识条目，实际放行", id)
+		}
 	}
 }
 
-// TestMessageEmptyContentSerialized：空正文消息序列化一定带 "content":""。
-// 对齐二号三号回归（cf-register-gonglue-010）：判卷自查时模型回一条
-// 只有工具调用、没有正文的 assistant 消息，Content="" 被 omitempty 省掉，
-// DeepSeek 整单报 422（messages[N] missing field `content`），
-// 前置连着 3 次判不了、烧光 ¥0.05 预算。Content 永不省略。
-func TestMessageEmptyContentSerialized(t *testing.T) {
-	// assistant 消息：只有工具调用，正文为空。
-	m := Message{Role: "assistant", ToolCalls: []ToolCall{{ID: "call-1", Type: "function"}}}
-	m.ToolCalls[0].Function.Name = "read"
-	m.ToolCalls[0].Function.Arguments = "{}"
-	b, err := json.Marshal(m)
+// G4-21 号：自进化修好的入口要进 BuildArgv——ApplyEntryPointFix 后，
+// BuildArgv 拼出的 argv[0] 是新入口，不是原始坏入口。
+func TestBuildArgvUsesEffectiveEntryPoint(t *testing.T) {
+	reg := loadTestRegistry(t)
+	tool := "cap-design-hyperframes" // cli、available，原始入口是 npx hyperframes
+	orig, ok := reg.Entry(tool)
+	if !ok {
+		t.Fatalf("Entry(%s) missing", tool)
+	}
+	if orig.EntryPoint == "git" {
+		t.Skip("原始入口已是 git，无法区分覆盖层")
+	}
+	argv, err := BuildArgv(reg, tool, []string{"--limit", "5"})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("BuildArgv before fix: %v", err)
 	}
-	if !strings.Contains(string(b), `"content":""`) {
-		t.Fatalf("空正文消息应带 \"content\":\"\"，实际 %s", string(b))
+	if len(argv) == 0 || argv[0] != "npx" {
+		t.Fatalf("修前 argv = %v, want argv[0] == npx （原始入口）", argv)
 	}
-	// 整单请求体里也一样：user + assistant（空正文带工具调用）+ tool。
-	req := chatRequest{Model: "deepseek-flash", Messages: []Message{
-		{Role: "user", Content: "判这步"},
-		m,
-		{Role: "tool", Content: "文件内容", ToolCallID: "call-1"},
-	}}
-	rb, err := json.Marshal(req)
+	if err := reg.ApplyEntryPointFix(tool, "git"); err != nil {
+		t.Fatalf("ApplyEntryPointFix: %v", err)
+	}
+	ep, ok := reg.EffectiveEntryPoint(tool)
+	if !ok || ep != "git" {
+		t.Fatalf("EffectiveEntryPoint = %q, %v, want git, true", ep, ok)
+	}
+	argv, err = BuildArgv(reg, tool, []string{"--limit", "5"})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("BuildArgv after fix: %v", err)
 	}
-	if !strings.Contains(string(rb), `"content":""`) {
-		t.Fatalf("请求体里空正文消息应带 \"content\":\"\"，实际 %s", string(rb))
-	}
-	// 反序列化回来的空正文仍是 ""（不丢字段）。
-	var back chatRequest
-	if err := json.Unmarshal(rb, &back); err != nil {
-		t.Fatal(err)
-	}
-	if back.Messages[1].Content != "" || len(back.Messages[1].ToolCalls) != 1 {
-		t.Fatalf("反序列化后 assistant 消息不对：%+v", back.Messages[1])
-	}
-}
-
-// TestToolMessageEmptyContent（M-4 回归）：tool 角色消息内容为空时
-// 保底填 "(empty output)"，不发空 content（部分网关会拒收）。
-func TestToolMessageEmptyContent(t *testing.T) {
-	m := ToolMessage("call-1", "")
-	if m.Role != "tool" || m.ToolCallID != "call-1" || m.Content != "(empty output)" {
-		t.Fatalf("空内容应保底填 (empty output)，得到 %+v", m)
-	}
-	m2 := ToolMessage("call-2", "  ")
-	if m2.Content != "(empty output)" {
-		t.Fatalf("空白内容应保底填 (empty output)，得到 %+v", m2)
-	}
-	m3 := ToolMessage("call-3", "文件内容")
-	if m3.Content != "文件内容" {
-		t.Fatalf("非空内容应原样保留，得到 %+v", m3)
-	}
-	// 保底后的消息序列化一定带 content 字段。
-	b, err := json.Marshal(m)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(b), `"content":"(empty output)"`) {
-		t.Fatalf("序列化应带 content，实际 %s", string(b))
-	}
-}
-
-// TestChatEmptyArgumentsNormalized（M-4 回归）：模型回的 tool_call
-// 若 Arguments 为空串 ""（不是 "{}"），统一保底填 "{}"，
-// 否则 DeepSeek 报 422，调用方解析也报错。
-func TestChatEmptyArgumentsNormalized(t *testing.T) {
-	body := `{"choices":[{"message":{"content":"","tool_calls":[{"id":"call-1","type":"function","function":{"name":"read","arguments":""}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`
-	srv := stubServer(t, http.StatusOK, body)
-	defer srv.Close()
-	c := New("deepseek-flash", "test-key")
-	c.BaseURL = srv.URL
-	c.TaskID = "t1"
-	m, fr, _, err := c.chatWithTaskMetaTools(t.Context(), []Message{{Role: "user", Content: "判这步"}}, "t1", nil)
-	if err != nil {
-		t.Fatalf("chatWithTaskMetaTools: %v", err)
-	}
-	if fr != "tool_calls" {
-		t.Fatalf("finish_reason = %q, want tool_calls", fr)
-	}
-	if len(m.ToolCalls) != 1 {
-		t.Fatalf("应有 1 次工具调用，得到 %+v", m.ToolCalls)
-	}
-	if m.ToolCalls[0].Function.Arguments != "{}" {
-		t.Fatalf("空 Arguments 应保底填 {}，得到 %q", m.ToolCalls[0].Function.Arguments)
+	if len(argv) == 0 || argv[0] != "git" {
+		t.Fatalf("argv = %v, want argv[0] == git （原始入口 %q 不应再出现）", argv, orig.EntryPoint)
 	}
 }

@@ -1,4 +1,4 @@
-// Package executor 是 007 超级 Agent 的直接执行层：原生执行 + 监工接线口。
+// Package executor 是 007 超级 Agent 的直接执行层：原生执行。
 //
 // 设计依据（《超级Agent-全新设计方案》v1.5，第 2、4、7 轮）：
 //   - 无沙箱无限制：主 Agent 直接跑命令 / 读写文件 / 调工具，完整 Login Shell
@@ -6,17 +6,10 @@
 //   - 短任务 ≤30 秒内联跑；长任务 >30 秒走后台协程（最长 1800 秒，超了杀掉），
 //     30 秒派单即返回纪律：Run 超过 30 秒的任务立刻返回任务句柄，不等结果。
 //   - 执行后只记账不拦截：每次执行的结果与费用进 ledger.db execution_ledger；
-//     写账本失败返回错误，不静默吞掉。
-//   - 监工三触发（交活前审、不可逆动作前审、长任务分片后审），NOTE / CONCERN /
-//     HALT 三级，HALT 最多打回 2 轮（初次 + 2 次重提，第 3 次 HALT 即终局，
-//     停下并上报用户，不再重提）。
+//     写账本失败不丢结果，只把失败记在 Result.LedgerErr 里并写日志（G4-9 号）。
+//   - 长任务分片落盘：CheckpointStage / LastStage 记录与查询 Stage 进度，
+//     重跑时从下一 Stage 接续；不做通用 shell 断点续跑。
 //
-// 本包只定义监工接口与调用点，不写监工的具体实现：CollectEvidenceBundle 与
-// Check 由 core/advisor.go 落位后接进来（Gemini 另一路在写），未接之前
-// Advisor 为 nil 表示不审。
-//
-// 铁律：不可逆动作（删文件 / 改配置 / 对外发钱）执行前必须过监工；HALT 时
-// 停止提交并把原因写进 execution_ledger 的 advisor_* 三字段；
 // 不写任何密钥、Token。
 package executor
 
@@ -25,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"strings"
@@ -33,6 +27,7 @@ import (
 	"time"
 
 	"007-super-agent/internal/ledger"
+	"007-super-agent/internal/nativetools"
 )
 
 // InlineThreshold 是内联执行的上限：≤30 秒等结果，>30 秒转后台协程。
@@ -43,112 +38,25 @@ const InlineThreshold = 30 * time.Second
 var MaxTimeout = 1800 * time.Second
 
 var (
-	ErrMissingEnv       = errors.New("executor: Login Shell 环境缺失")
-	ErrInvalidTimeout   = errors.New("executor: 超时必须 > 0")
-	ErrAdvisorHalt      = errors.New("executor: 监工 HALT，打回重做")
-	ErrAdvisorHaltFinal = errors.New("executor: 监工第 3 次 HALT，终局，停下上报用户")
-	ErrNoAdvisor        = errors.New("executor: 未接监工，无法审查")
+	ErrMissingEnv     = errors.New("executor: Login Shell 环境缺失")
+	ErrInvalidTimeout = errors.New("executor: 超时必须 > 0")
 )
-
-// Verdict 是监工三级便签。
-type Verdict string
-
-const (
-	VerdictNone    Verdict = "NONE"
-	VerdictNote    Verdict = "NOTE"
-	VerdictConcern Verdict = "CONCERN"
-	VerdictHalt    Verdict = "HALT"
-)
-
-// Trigger 是监工的三处审查触发点（第 7 轮）。
-type Trigger string
-
-const (
-	TriggerDelivery  Trigger = "delivery"   // 交活前审
-	TriggerPreAction Trigger = "pre-action" // 不可逆动作前审
-	TriggerShard     Trigger = "shard"      // 长任务分片后审
-)
-
-// Task 是监工要审的一件事。
-type Task struct {
-	TaskID           string
-	SessionID        string
-	ToolID           string
-	Text             string // 任务原话
-	Command          string // 实际要跑的命令（拼好的可读串）
-	Irreversible     bool
-	IrreversibleKind string // delete-file / modify-config / send-money
-	Draft            string // 拟交付结论（交活前审用）
-	// StageNo / ArtifactPath 是长任务分片的边界信息（第 14 步 B-06）：
-	// 分片审通过后按此落盘；Stage 语义由调用方（工具）定义。
-	StageNo      int    // 本次分片的 Stage 号（从 1 开始；0 表示非分片）
-	ArtifactPath string // 本 Stage 的落盘产物路径（为空表示无产物）
-	// WorkDir 是计划任务的工作目录（交活前审核对落盘用；单步任务为空）。
-	WorkDir string
-}
-
-// Evidence 是监工收到的五件套硬证据（第 7 轮，硬封顶 ≤3000 token，
-// 由 core/advisor.go 的 CollectEvidenceBundle 从宿主机直接抓，
-// 不经过执行方的自述）。
-type Evidence struct {
-	TaskText            string   // 任务原话 + 验收 ≤300 token
-	Diff                string   // git diff -U5 业务与测试源码 ≤1200 token
-	Commands            []string // ledger 里真实命令与退出码 ≤500 token
-	ArtifactFingerprint string   // 产物 os.Stat 指纹 ≤200 token
-	Draft               string   // 拟交付结论 ≤400 token
-}
-
-// CheckResult 是一次审查的结果。
-type CheckResult struct {
-	Verdict    Verdict
-	Note       string // ≤600 字，HALT 时写明打回原因
-	RetryCount int    // 该任务累计 HALT 次数（0..3）
-}
-
-// Advisor 是监工的接口：收证据 + 审查。具体实现在 core/advisor.go。
-// 收证据要带 trigger：pre-action 预审时证据包必须带拟执行的命令与目标
-// （动作尚未执行，无法验证完成度）；delivery 交活前审带拟交付结论。
-type Advisor interface {
-	CollectEvidenceBundle(task Task, trigger Trigger) (Evidence, error)
-	Check(evidence Evidence, trigger Trigger) (CheckResult, error)
-}
-
-// IrreversibleKind 是三类不可逆动作。
-const (
-	KindDeleteFile   = "delete-file"   // 删文件
-	KindModifyConfig = "modify-config" // 改配置
-	KindSendMoney    = "send-money"    // 对外发钱
-)
-
-// ClassifyIrreversible 按命令名粗判是否不可逆：rm / shred 这类删文件的
-// 命令即使调用方没标也必须审；改配置与发钱由调用方显式标记（命令形态
-// 太多，靠名字猜不准，不硬猜）。
-func ClassifyIrreversible(argv []string) (bool, string) {
-	if len(argv) == 0 {
-		return false, ""
-	}
-	switch argv[0] {
-	case "rm", "shred", "unlink":
-		return true, KindDeleteFile
-	}
-	return false, ""
-}
 
 // Result 是一次执行的结果。
 type Result struct {
-	TaskID            string
-	SessionID         string
-	ToolID            string
-	Command           string
-	ExitCode          int
-	StdoutTail        string // 标准输出末尾 20 行
-	ErrHead           string // 错误头 600 字（按字符截断）
-	DurationMs        int64
-	Status            string // success / failure
-	AdvisorVerdict    Verdict
-	AdvisorRetryCount int
-	AdvisorNote       string
-	Killed            bool // 是否被超时杀掉
+	TaskID     string
+	SessionID  string
+	ToolID     string
+	Command    string
+	ExitCode   int
+	StdoutTail string // 标准输出末尾 20 行
+	ErrHead    string // 错误头 600 字（按字符截断）
+	DurationMs int64
+	Status     string // success / failure
+	Killed     bool   // 是否被超时杀掉
+	// LedgerErr 是记账失败时的错误文本（G4-9 号）：执行结果本身不受影响，
+	// 只记不丢；为空表示记账成功或无需记账（Ledger 为 nil）。
+	LedgerErr string
 	// StdoutFull / StderrFull 是完整输出（第 21 步：多步骤计划的产物落盘用）。
 	// 只读字段，不参与既有记账口径；单路硬封顶 1MB，超了截断并留标记。
 	StdoutFull string
@@ -188,25 +96,13 @@ type RunRequest struct {
 	Argv      []string // 要跑的命令与参数
 	Dir       string   // 工作目录（空 = 继承守护进程 cwd；锻造 staging 测试用它，
 	// 否则相对路径参数在守护进程 cwd 下找不到输入文件）
-	Timeout          time.Duration // ≤30s 内联，>30s 后台；>1800s 截到 1800s
-	Irreversible     bool
-	IrreversibleKind string
-	Text             string // 任务原话（监工证据用）
-
-	// preVerdict / preNote 由 Run 在不可逆动作前审通过后填入，runCmd
-	// 随执行结果一起记账（NOTE / CONCERN 也要留痕）。
-	preVerdict Verdict
-	preNote    string
+	Timeout time.Duration // ≤30s 内联，>30s 后台；>1800s 截到 1800s
 }
 
 // Executor 是直接执行层。
 type Executor struct {
-	Ledger  *ledger.Ledger
-	Advisor Advisor  // nil 表示未接监工，不审
-	Env     []string // nil 时继承 os.Environ()；测试可注入缺 HOME 的环境
-
-	mu    sync.Mutex
-	halts map[string]int // taskID -> 累计 HALT 次数
+	Ledger *ledger.Ledger
+	Env    []string // nil 时继承 os.Environ()；测试可注入缺 HOME 的环境
 }
 
 // truncateRunes 按字符截断到 n 个字（第 6 轮坑 2：先转 []rune）。
@@ -255,95 +151,37 @@ func (e *Executor) checkEnv() error {
 	return nil
 }
 
-// record 写一行执行回执。失败返回错误，不静默吞掉。
+// record 写一行执行回执。失败返回错误，由调用方按 G4-9 号处理
+// （记进 Result.LedgerErr，不丢结果）。
+// G4-9 号第 4 条（可选，顺手做）：SQLite 忙/锁错误重试一次
+// （等 100ms 再试一次），仍失败才返回错误。
 func (e *Executor) record(r *Result) error {
 	if e.Ledger == nil {
 		return nil
 	}
-	verdict := string(r.AdvisorVerdict)
-	if verdict == "" {
-		verdict = string(VerdictNone)
+	rec := ledger.ExecutionRecord{
+		SessionID:  r.SessionID,
+		TaskID:     r.TaskID,
+		ToolID:     r.ToolID,
+		Command:    r.Command,
+		ExitCode:   r.ExitCode,
+		StdoutTail: r.StdoutTail,
+		ErrHead:    r.ErrHead,
+		DurationMs: r.DurationMs,
+		Status:     r.Status,
 	}
-	_, err := e.Ledger.RecordExecution(ledger.ExecutionRecord{
-		SessionID:         r.SessionID,
-		TaskID:            r.TaskID,
-		ToolID:            r.ToolID,
-		Command:           r.Command,
-		ExitCode:          r.ExitCode,
-		StdoutTail:        r.StdoutTail,
-		ErrHead:           r.ErrHead,
-		DurationMs:        r.DurationMs,
-		Status:            r.Status,
-		AdvisorVerdict:    verdict,
-		AdvisorRetryCount: r.AdvisorRetryCount,
-		AdvisorNote:       r.AdvisorNote,
-	})
+	_, err := e.Ledger.RecordExecution(rec)
+	if err != nil && isLedgerBusy(err) {
+		time.Sleep(100 * time.Millisecond)
+		_, err = e.Ledger.RecordExecution(rec)
+	}
 	return err
 }
 
-// Check 在一处触发点跑一次审查，执行 HALT 最多打回 2 轮的封顶：
-// 同一任务第 3 次 HALT 返回 ErrAdvisorHaltFinal，调用方必须停下上报用户。
-func (e *Executor) Check(task Task, trigger Trigger) (CheckResult, error) {
-	if e.Advisor == nil {
-		return CheckResult{Verdict: VerdictNone}, ErrNoAdvisor
-	}
-	ev, err := e.Advisor.CollectEvidenceBundle(task, trigger)
-	if err != nil {
-		return CheckResult{}, fmt.Errorf("executor: 收证据失败: %w", err)
-	}
-	res, err := e.Advisor.Check(ev, trigger)
-	if err != nil {
-		return CheckResult{}, fmt.Errorf("executor: 审查失败: %w", err)
-	}
-	if res.Verdict == VerdictHalt {
-		e.mu.Lock()
-		if e.halts == nil {
-			e.halts = map[string]int{}
-		}
-		e.halts[task.TaskID]++
-		res.RetryCount = e.halts[task.TaskID]
-		e.mu.Unlock()
-		if res.RetryCount >= 3 {
-			return res, ErrAdvisorHaltFinal
-		}
-		return res, ErrAdvisorHalt
-	}
-	return res, nil
-}
-
-// ReviewDelivery 是触发点 ①：交活前审。HALT 时停止提交，原因记账。
-func (e *Executor) ReviewDelivery(task Task) (CheckResult, error) {
-	res, err := e.Check(task, TriggerDelivery)
-	if err != nil && !errors.Is(err, ErrAdvisorHalt) && !errors.Is(err, ErrAdvisorHaltFinal) {
-		return res, err
-	}
-	if res.Verdict == VerdictHalt {
-		_ = e.record(&Result{
-			TaskID: task.TaskID, SessionID: task.SessionID, ToolID: task.ToolID, Command: task.Command,
-			ExitCode: -1, Status: "failure",
-			AdvisorVerdict: VerdictHalt, AdvisorRetryCount: res.RetryCount,
-			AdvisorNote: res.Note,
-		})
-	}
-	return res, err
-}
-
-// ReviewShard 是触发点 ③：长任务分片后审。审通过且 Task 带了 Stage 号时，
-// 把该 Stage 的完成进度落盘（stage_no + 产物路径进 execution_ledger），
-// 重跑时用 LastStage 查最后一个已完成 Stage，从下一 Stage 接续。
-// 不做通用 shell 断点续跑（第三方 CLI 的内存状态外部救不回来），
-// 只做 Stage 边界落盘。Ledger 为 nil 时只审不落盘。
-func (e *Executor) ReviewShard(task Task) (CheckResult, error) {
-	res, err := e.Check(task, TriggerShard)
-	if err != nil {
-		return res, err
-	}
-	if task.StageNo > 0 {
-		if cerr := e.CheckpointStage(task.TaskID, task.SessionID, task.ToolID, task.StageNo, task.ArtifactPath); cerr != nil {
-			return res, fmt.Errorf("executor: Stage %d 落盘失败: %w", task.StageNo, cerr)
-		}
-	}
-	return res, nil
+// isLedgerBusy 判断记账失败是否 SQLite 忙/锁（值得重试一次）。
+func isLedgerBusy(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "locked") || strings.Contains(msg, "busy")
 }
 
 // CheckpointStage 记录长任务一个 Stage 的完成进度（Stage 边界落盘）。
@@ -385,41 +223,7 @@ func (e *Executor) Run(req RunRequest) (*Result, *Handle, error) {
 	if len(req.Argv) == 0 {
 		return nil, nil, fmt.Errorf("executor: 命令为空")
 	}
-	// 不可逆动作：调用方没标也按命令名粗判，漏标也必须审。
-	irrev, kind := req.Irreversible, req.IrreversibleKind
-	if !irrev {
-		if b, k := ClassifyIrreversible(req.Argv); b {
-			irrev, kind = true, k
-		}
-	}
 	cmdStr := strings.Join(req.Argv, " ")
-	task := Task{
-		TaskID: req.TaskID, SessionID: req.SessionID, ToolID: req.ToolID,
-		Text: req.Text, Command: cmdStr,
-		Irreversible: irrev, IrreversibleKind: kind,
-	}
-	// 触发点 ②：不可逆动作前审。HALT 时不跑，原因记账。
-	if irrev && e.Advisor != nil {
-		res, err := e.Check(task, TriggerPreAction)
-		if err != nil && !errors.Is(err, ErrAdvisorHalt) && !errors.Is(err, ErrAdvisorHaltFinal) {
-			return nil, nil, err
-		}
-		if res.Verdict == VerdictHalt {
-			r := &Result{
-				TaskID: req.TaskID, SessionID: req.SessionID, ToolID: req.ToolID, Command: cmdStr,
-				ExitCode: -1, Status: "failure",
-				AdvisorVerdict: VerdictHalt, AdvisorRetryCount: res.RetryCount,
-				AdvisorNote: res.Note,
-			}
-			if recErr := e.record(r); recErr != nil {
-				return nil, nil, recErr
-			}
-			return r, nil, err // err 为 ErrAdvisorHalt 或 ErrAdvisorHaltFinal
-		}
-		task.Draft = res.Note // NOTE / CONCERN 的便签随执行结果一起记账
-		req.preVerdict = res.Verdict
-		req.preNote = res.Note
-	}
 
 	if timeout <= InlineThreshold {
 		r, err := e.runInline(req, cmdStr, timeout)
@@ -468,6 +272,10 @@ func capFullOutput(s string) string {
 // runCmd 真正跑命令：建进程组（超时杀整组）、抓输出、记账。
 func (e *Executor) runCmd(ctx context.Context, req RunRequest, cmdStr string, timeout time.Duration, cancel context.CancelFunc) (*Result, error) {
 	start := time.Now()
+	// 原生工具：argv[0] 是 "native:<名>" 时直接调进程内的 Go 函数，不起子进程。
+	if len(req.Argv) > 0 && strings.HasPrefix(req.Argv[0], "native:") {
+		return e.runNative(ctx, req, cmdStr, timeout)
+	}
 	cmd := exec.CommandContext(ctx, req.Argv[0], req.Argv[1:]...)
 	if req.Dir != "" {
 		cmd.Dir = req.Dir
@@ -485,10 +293,9 @@ func (e *Executor) runCmd(ctx context.Context, req RunRequest, cmdStr string, ti
 	dur := time.Since(start)
 	r := &Result{
 		TaskID: req.TaskID, SessionID: req.SessionID, ToolID: req.ToolID, Command: cmdStr,
-		StdoutTail:     lastLines(stdout.String(), 20),
-		ErrHead:        truncateRunes(stderr.String(), 600),
-		DurationMs:     dur.Milliseconds(),
-		AdvisorVerdict: req.preVerdict, AdvisorNote: req.preNote,
+		StdoutTail: lastLines(stdout.String(), 20),
+		ErrHead:    truncateRunes(stderr.String(), 600),
+		DurationMs: dur.Milliseconds(),
 		StdoutFull: capFullOutput(stdout.String()),
 		StderrFull: capFullOutput(stderr.String()),
 	}
@@ -510,8 +317,42 @@ func (e *Executor) runCmd(ctx context.Context, req RunRequest, cmdStr string, ti
 		r.ExitCode = 0
 		r.Status = "success"
 	}
+	// G4-9 号：记账失败不丢结果——命令已跑完，只把失败记在 LedgerErr 里
+	// 并写一行日志（journal 可 grep“记账失败”），执行状态
+	// （Status/ExitCode）原样返回，调用方按成功处理。
 	if recErr := e.record(r); recErr != nil {
-		return nil, recErr
+		r.LedgerErr = recErr.Error()
+		log.Printf("executor task=%s tool=%s 记账失败: %v", req.TaskID, req.ToolID, recErr)
+	}
+	return r, nil
+}
+
+// runNative 在进程内跑原生工具（argv[0] 为 "native:<名>"），结果口径与
+// runCmd 一致：末 20 行、错头 600 字、完整输出封顶 1MB、记账。
+func (e *Executor) runNative(ctx context.Context, req RunRequest, cmdStr string, timeout time.Duration) (*Result, error) {
+	start := time.Now()
+	name := strings.TrimPrefix(req.Argv[0], "native:")
+	stdout, stderr, exitCode := nativetools.Dispatch(ctx, name, req.Argv[1:], req.Dir)
+	dur := time.Since(start)
+	r := &Result{
+		TaskID: req.TaskID, SessionID: req.SessionID, ToolID: req.ToolID, Command: cmdStr,
+		StdoutTail: lastLines(stdout, 20),
+		ErrHead:    truncateRunes(stderr, 600),
+		DurationMs: dur.Milliseconds(),
+		StdoutFull: capFullOutput(stdout),
+		StderrFull: capFullOutput(stderr),
+	}
+	if exitCode == 0 {
+		r.ExitCode = 0
+		r.Status = "success"
+	} else {
+		r.ExitCode = exitCode
+		r.Status = "failure"
+	}
+	// G4-9 号：与 runCmd 同口径，记账失败不丢结果（见上）。
+	if recErr := e.record(r); recErr != nil {
+		r.LedgerErr = recErr.Error()
+		log.Printf("executor task=%s tool=%s 记账失败: %v", req.TaskID, req.ToolID, recErr)
 	}
 	return r, nil
 }

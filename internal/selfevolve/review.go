@@ -3,8 +3,8 @@
 // 注册表每周重建一次。
 //
 // 闭环四步（每天 04:30，精炼 04:00 之后跑）：
-//  1. 聚合：最近 7 天账本信号（执行失败 / 探针失败 / 监工 HALT /
-//     CONCERN / 分诊错选代理 / 费用突增），见 ledger.AggregateSignals。
+//  1. 聚合：最近 7 天账本信号（执行失败 / 探针失败 /
+//     分诊错选代理 / 费用突增），见 ledger.AggregateSignals。
 //  2. 点评：调一次 worker 模型（提示词冻结在 llm 包），输出教训与提议。
 //  3. 分档：同一签名 7 天内 ≥3 次才产生提议；能自动应用的只有
 //     注册表元数据修正（entry_point 修路 + 探针验证），其余
@@ -140,8 +140,6 @@ func formatSignals(s ledger.SignalCounts) string {
 	}
 	writeCounts(ledger.SigExecFail, s.ExecFailures)
 	writeCounts(ledger.SigProbeFail, s.ProbeFailures)
-	writeCounts(ledger.SigAdvisorHalt, s.AdvisorHalts)
-	writeCounts(ledger.SigAdvisorConcern, s.AdvisorConcerns)
 	writeCounts(ledger.SigTriageMisfire, s.TriageMisfires)
 	if s.ExpenseSpike {
 		fmt.Fprintf(&sb, "%s: 今日费用 %d 毫分，前 7 日均 %d 毫分，超 2 倍；7 天内突增 %d 天\n",

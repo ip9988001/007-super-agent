@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -125,95 +126,7 @@ func TestRecallReferenceContent(t *testing.T) {
 	}
 }
 
-// 3d. 线 B 第一阶段：l3/ 进入召回扫描根，l3 文件能被词法召回；
-// l2/ 为空也不影响召回；Open 建出 l3 七类与 l2 目录。
-func TestRecallL3Lessons(t *testing.T) {
-	st := openTest(t)
-	for _, c := range L3Categories {
-		if _, err := os.Stat(filepath.Join(st.root, "l3", c)); err != nil {
-			t.Fatalf("Open 应建出 l3/%s: %v", c, err)
-		}
-	}
-	if _, err := os.Stat(filepath.Join(st.root, "l2")); err != nil {
-		t.Fatalf("Open 应建出 l2: %v", err)
-	}
-	l3Dir := filepath.Join(st.root, "l3", "lessons")
-	body := "# [教训] 抓验证页教训\n\n## 来源\n- **日期**: 2026-11-18\n\n## 内容\n抓验证页要用反检测浏览器，普通 curl 只回空壳。\n\n## 状态\n- **状态**: active\n"
-	if err := os.WriteFile(filepath.Join(l3Dir, "lesson-l3-test.md"), []byte(body), 0o644); err != nil {
-		t.Fatalf("WriteFile l3: %v", err)
-	}
-	res, err := st.Recall("验证页反检测浏览器")
-	if err != nil {
-		t.Fatalf("Recall: %v", err)
-	}
-	found := false
-	for _, r := range res {
-		if r.Source == "l3/lessons/lesson-l3-test" {
-			found = true
-			if !strings.Contains(r.Text, "反检测浏览器") {
-				t.Fatalf("l3 文本应取 ## 内容 节，实为 %q", r.Text)
-			}
-		}
-	}
-	if !found {
-		t.Fatalf("l3 文件应进召回候选，实为 %v", res)
-	}
-}
-
-// 3e. 线 B 第一阶段：RecallCandidates 是评测专用入口，返回完整排序候选；
-// Recall 仍只交付前 3 条，生产交付语义不变。
-func TestRecallCandidatesDoesNotChangeDelivery(t *testing.T) {
-	st := openTest(t)
-	for _, title := range []string{"甲词条", "乙词条", "丙词条", "丁词条", "戊词条"} {
-		if err := st.WriteWiki(WikiEntry{Kind: KindConcepts, Title: title,
-			Summary: "候选测试摘要", Body: "候选测试正文"}); err != nil {
-			t.Fatalf("WriteWiki %s: %v", title, err)
-		}
-	}
-	all, err := st.RecallCandidates("候选测试", 40)
-	if err != nil {
-		t.Fatalf("RecallCandidates: %v", err)
-	}
-	if len(all) != 5 {
-		t.Fatalf("RecallCandidates(40) 应返回全部 5 条候选，实为 %d", len(all))
-	}
-	top, err := st.Recall("候选测试")
-	if err != nil {
-		t.Fatalf("Recall: %v", err)
-	}
-	if len(top) != 3 {
-		t.Fatalf("Recall 仍应只交付 3 条，实为 %d", len(top))
-	}
-	for i := range top {
-		if top[i] != all[i] {
-			t.Fatalf("交付前 3 条须与候选排序一致：%v vs %v", top, all)
-		}
-	}
-}
-
-// 1b. 线 B 第二阶段第 3 棒（用户 2026-11-24 09:12 纠正）：
-// WriteWiki 落盘前不再掩码（旧节点 1 已取消）——密钥必须保持可用，
-// 007 要用密钥调 API 才能干活。合成假密钥原样落盘，模型照常用。
-func TestWriteWikiKeepsSecretsUsable(t *testing.T) {
-	st := openTest(t)
-	// 合成假密钥，只用于验证落盘口径。
-	fake := "sk-FAKEKEY1234567890abcdef"
-	err := st.WriteWiki(WikiEntry{Kind: KindConcepts, Title: "脱敏词条",
-		Summary: "测试摘要", Body: "调用时用的 key 是 " + fake + "，用完即换。"})
-	if err != nil {
-		t.Fatalf("WriteWiki: %v", err)
-	}
-	data, err := os.ReadFile(filepath.Join(st.root, "wiki", "concepts", "脱敏词条.md"))
-	if err != nil {
-		t.Fatalf("wiki 文件未落盘: %v", err)
-	}
-	if !strings.Contains(string(data), fake) {
-		t.Fatalf("假密钥原文应原样落盘（09:12 纠正：密钥保持可用）：%q", string(data))
-	}
-	if strings.Contains(string(data), "[REDACTED]") {
-		t.Fatalf("落盘文件不应含掩码：%q", string(data))
-	}
-}
+// 3c. 无 Summary 行 / 无 ## 内容 节的高分命中，展示文本兜底取正文前几行，不回空。
 func TestRecallFallbackText(t *testing.T) {
 	st := openTest(t)
 	refDir := filepath.Join(st.root, "reference", "protocols")
@@ -243,7 +156,7 @@ func TestRecallFallbackText(t *testing.T) {
 func TestRolloverCapAndChain(t *testing.T) {
 	st := openTest(t)
 	long := strings.Repeat("换页长文。", 2000) // 10000 字
-	sum, rolled, err := st.Rollover(210000, long)
+	sum, rolled, err := st.Rollover(310000, long)
 	if err != nil || !rolled {
 		t.Fatalf("Rollover 应换页：rolled=%v err=%v", rolled, err)
 	}
@@ -253,15 +166,52 @@ func TestRolloverCapAndChain(t *testing.T) {
 	if !strings.HasSuffix(sum, "进入新会话。") {
 		t.Fatalf("摘要应以页脚收尾")
 	}
+	// 页脚不许声称“已归档”——机械截断没有任何归档动作。
+	if strings.Contains(sum, "已归档") {
+		t.Fatalf("页脚不应声称已归档，实为 %q", sum)
+	}
 	// 未超阈值不换页。
-	if _, rolled, _ := st.Rollover(199999, long); rolled {
-		t.Fatalf("199999 token 不应换页")
+	if _, rolled, _ := st.Rollover(299999, long); rolled {
+		t.Fatalf("299999 token 不应换页")
 	}
 	// 再换 9 次，链只留 8 条。
 	for i := 0; i < 9; i++ {
-		if _, _, err := st.Rollover(210000, long); err != nil {
+		if _, _, err := st.Rollover(310000, long); err != nil {
 			t.Fatalf("Rollover %d: %v", i, err)
 		}
+	}
+	chain, err := st.ListCarryover()
+	if err != nil {
+		t.Fatalf("ListCarryover: %v", err)
+	}
+	if len(chain) != MaxCarryover {
+		t.Fatalf("换页链应留 8 条，实为 %d", len(chain))
+	}
+}
+
+// 4b. StoreCarryover：存什么留什么，文件名不撞，链只留 8 条。
+func TestStoreCarryover(t *testing.T) {
+	st := openTest(t)
+	p, err := st.StoreCarryover("接续摘要正文")
+	if err != nil {
+		t.Fatalf("StoreCarryover: %v", err)
+	}
+	data, err := os.ReadFile(p)
+	if err != nil || string(data) != "接续摘要正文" {
+		t.Fatalf("留底内容应原样读回：%q err=%v", string(data), err)
+	}
+	// 同一秒内连存 10 条，文件名必须各不相同
+	// （旧版内存计数器 seq 重启后从 0 开始，会撞名覆盖旧文件）。
+	seen := map[string]bool{}
+	for i := 0; i < 10; i++ {
+		pi, err := st.StoreCarryover("第 N 条")
+		if err != nil {
+			t.Fatalf("StoreCarryover %d: %v", i, err)
+		}
+		if seen[pi] {
+			t.Fatalf("文件名撞了：%s", pi)
+		}
+		seen[pi] = true
 	}
 	chain, err := st.ListCarryover()
 	if err != nil {
@@ -291,8 +241,6 @@ func TestWriteWikiRejectBadTitle(t *testing.T) {
 }
 
 // 附加：未注入语义时只用词法；注入后合并去重。
-// SemanticEnabled 默认关闭（线 B 第二阶段第 1 步临时停用），本测试为验证
-// 合并逻辑，临时打开开关、测完恢复。
 func TestRecallSemanticOptional(t *testing.T) {
 	st := openTest(t)
 	if err := st.WriteWiki(WikiEntry{Kind: KindEntities, Title: "向量词条", Summary: "向量测试摘要", Body: "向量测试正文"}); err != nil {
@@ -302,9 +250,6 @@ func TestRecallSemanticOptional(t *testing.T) {
 	if err != nil || len(res) == 0 {
 		t.Fatalf("纯词法应命中：res=%v err=%v", res, err)
 	}
-	oldEnabled := SemanticEnabled
-	SemanticEnabled = true
-	defer func() { SemanticEnabled = oldEnabled }()
 	st.WithSemantic(func(q string) ([]Result, error) {
 		return []Result{{Source: "wiki/entities/向量词条", Text: "语义结果", Score: 99}}, nil
 	})
@@ -315,5 +260,30 @@ func TestRecallSemanticOptional(t *testing.T) {
 	// 词条本身同源取最高分（99），L1 那行日志另计一条（“测试”命中 1 次）。
 	if len(res) != 2 || res[0].Score != 99 || res[0].Source != "wiki/entities/向量词条" {
 		t.Fatalf("语义合并应同源取最高分：%v", res)
+	}
+}
+
+// G4-10 号：语义失败不扔词法结果——降级返回词法候选，不返回 error，
+// 并记下降级标记（LastSemanticErr 非零）；词法本身失败时仍报错（不降级）。
+func TestRecallSemanticFailureDegradesToLexical(t *testing.T) {
+	st := openTest(t)
+	if err := st.WriteWiki(WikiEntry{Kind: KindEntities, Title: "降级词条", Summary: "降级测试摘要", Body: "降级测试正文"}); err != nil {
+		t.Fatal(err)
+	}
+	st.WithSemantic(func(q string) ([]Result, error) {
+		return nil, errors.New("ollama down")
+	})
+	if !st.LastSemanticErr().IsZero() {
+		t.Fatal("失败前标记应为零值")
+	}
+	res, err := st.Recall("降级测试")
+	if err != nil {
+		t.Fatalf("语义失败应降级、不应返回 error：%v", err)
+	}
+	if len(res) == 0 {
+		t.Fatal("降级后应返回词法结果，实际为空")
+	}
+	if st.LastSemanticErr().IsZero() {
+		t.Fatal("语义失败后应记下降级标记")
 	}
 }

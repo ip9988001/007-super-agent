@@ -115,19 +115,6 @@ func stubModel(t *testing.T) ModelCall {
 	}
 }
 
-// stubReview 返回固定 verdict；noteReview 可按次数排 HALT。
-func stubReview(verdicts ...string) ReviewFunc {
-	i := 0
-	return func(ctx context.Context, taskID, title, body, workDir string) (string, string, error) {
-		v := "NOTE"
-		if i < len(verdicts) {
-			v = verdicts[i]
-		}
-		i++
-		return v, "stub review: " + v, nil
-	}
-}
-
 // forgeMockTransport 是 forge 测试的 HTTP 桩（与 retrieval 包内桩同构）。
 type forgeMockTransport struct {
 	handler  func(req *http.Request) (*http.Response, error)
@@ -210,7 +197,7 @@ func newTestPipeline(t *testing.T, mt *forgeMockTransport) (*Pipeline, *Store, *
 	ret.Now = fixedNow
 	p := &Pipeline{
 		Store: store, Reg: reg, Led: led, Ret: ret,
-		Model: stubModel(t), Review: stubReview(), Run: stubRunner{},
+		Model: stubModel(t), Run: stubRunner{},
 		SessionID: "test-session", Now: fixedNow,
 		DailyBudgetMilli: 500, MaxGapsPerDay: 3,
 	}
@@ -399,46 +386,6 @@ func TestStaticScan(t *testing.T) {
 	}
 }
 
-func TestAdvisorGateHaltRework(t *testing.T) {
-	p, store, _, _ := newTestPipeline(t, emptySearchMock())
-	// 第 1 次 HALT，第 2 次 NOTE：重做 1 轮后通过。
-	p.Review = stubReview("HALT", "NOTE")
-	reworked := false
-	err := p.advisorGate(context.Background(), "forge-2026-11-19", "审蓝图", "body",
-		t.TempDir(), EvAdvisorBlueprintHalt, EvAdvisorBlueprintPass, "gap-2026-11-19-001", "bp-1",
-		func(note string) (string, error) {
-			reworked = true
-			if !strings.Contains(note, "HALT") {
-				t.Errorf("重做回调没收到监工意见：%q", note)
-			}
-			return "reworked body", nil
-		})
-	if err != nil {
-		t.Fatalf("advisorGate 应在重做后通过：%v", err)
-	}
-	if !reworked {
-		t.Fatalf("HALT 后应调用重做回调")
-	}
-	// 连续 3 次 HALT → 驳回。
-	p.Review = stubReview("HALT", "HALT", "HALT")
-	err = p.advisorGate(context.Background(), "forge-2026-11-19", "审蓝图", "body",
-		t.TempDir(), EvAdvisorBlueprintHalt, EvAdvisorBlueprintPass, "gap-2026-11-19-001", "bp-1",
-		func(note string) (string, error) { return "body", nil })
-	if !errors.Is(err, errAdvisorRejected) {
-		t.Fatalf("3 次 HALT 应驳回，得到：%v", err)
-	}
-	events, _ := store.ReadEvents()
-	halts := 0
-	for _, e := range events {
-		if e.Event == EvAdvisorBlueprintHalt {
-			halts++
-		}
-	}
-	if halts < 4 {
-		t.Fatalf("账本应记下多次 halt 事件，实际 %d 条", halts)
-	}
-}
-
 func TestPublicEntriesExcludesPrivateCLI(t *testing.T) {
 	_, _, reg, _ := newTestFixture(t)
 	entry := func(id string, priv bool) registry.Entry {
@@ -509,7 +456,7 @@ func TestProcessGapSelfBuild(t *testing.T) {
 	// 账本事件链完整。
 	events, _ := store.ReadEvents()
 	want := []string{EvReuseSearchDone, EvSearchExhaustedNoMatch, EvBlueprintWritten,
-		EvAdvisorBlueprintPass, EvTestPass, EvAdvisorTestPass, EvRegistered}
+		EvTestPass, EvRegistered}
 	for _, w := range want {
 		found := false
 		for _, e := range events {
@@ -669,69 +616,6 @@ func TestParseBlueprintArrayFields(t *testing.T) {
 	}
 	if bp.SafetyChecks != "no network\nno writes" {
 		t.Fatalf("safety_checks 数组未拼接：%q", bp.SafetyChecks)
-	}
-}
-
-func TestTestReviewBody_CompactAndComplete(t *testing.T) {
-	// 2026-11-19 缺口 1 实测：test-result.md 全文送审被监工证据截断，
-	// 只剩第 1 条用例可见，监工按假测试铁律连打回 3 次驳回缺口。
-	// 紧凑审阅体必须塞进 400 token（≈667 rune）截断窗口，且逐条
-	// 断言行一个不少。
-	tr := &retrieval.Trace{
-		GapID:        "gap-2026-11-19-001",
-		Layer0Detail: "注册表 84 条：最高重叠 1 个关键词（cap-fetch-agent-reach），无 ≥2 命中；隔离/弃用记录 0 条：无 ≥2 命中",
-		Rounds: []retrieval.SearchRound{
-			{Query: "todo markdown json converter language:python", Page: 1, Ecosystem: "python"},
-			{Query: "todo markdown json converter language:javascript", Page: 1, Ecosystem: "javascript", Reason: "OFF_TOPIC"},
-			{Query: "todo markdown json converter language:go", Page: 1, Ecosystem: "go", Reason: "OFF_TOPIC"},
-		},
-		SearchesUsed: 3, CoreUsed: 0, Outcome: "exhausted",
-	}
-	verdicts := []testVerdict{
-		{Name: "正常：扫描单个 todo.md 输出任务 JSON", ExitCode: 0, Expect: `"tasks": 6`, Passed: true, Matched: true},
-		{Name: "正常：--compact 输出紧凑 JSON", ExitCode: 0, Expect: `"checked":true`, Passed: true, Matched: true},
-		{Name: "边界：空 Markdown 文件任务数为 0", ExitCode: 0, Expect: `"tasks": 0`, Passed: true, Matched: true},
-		{Name: "边界：代码围栏内的伪复选框被跳过", ExitCode: 0, Expect: `"tasks": 2`, Passed: true, Matched: true},
-		{Name: "失败：输入路径不存在", ExitCode: 2, Expect: "error: path not found", ExpectFail: true, Passed: true, Matched: true},
-	}
-	body := testReviewBody(tr, "自造依据：3 次搜索无合格候选（候选 0 个，覆盖 0%<80%），故自造；自造零上游代码，无胶水/许可/非公开接口问题。约束：脚本只用标准库、离线跑，解析库须安装、不在采用之列。", verdicts)
-	if n := len([]rune(body)); n > 720 {
-		t.Fatalf("审阅体 %d rune，超出 720 上限（监工截断窗口），全文：\n%s", n, body)
-	}
-	// 关键内容必须全在前 660 rune 内（截断只吃得到尾巴的证据行）。
-	head := string([]rune(body)[:min(660, len([]rune(body)))])
-	for _, v := range verdicts {
-		if !strings.Contains(head, v.Name) {
-			t.Fatalf("前 660 rune 缺用例名 %q", v.Name)
-		}
-		if !strings.Contains(head, v.Expect) {
-			t.Fatalf("前 660 rune 缺断言 %q", v.Expect)
-		}
-	}
-	for _, want := range []string{"查询基", "后缀：python | javascript | go", "top10=0", "回退反证", "共5条，通过5条"} {
-		if !strings.Contains(head, want) {
-			t.Fatalf("前 660 rune 缺 %q，全文：\n%s", want, body)
-		}
-	}
-	if !strings.Contains(body, "git_diff 不适用") {
-		t.Fatalf("审阅体缺 git_diff 说明，全文：\n%s", body)
-	}
-	// 超长输入也不得砍逐条核验行：查询词行应先被砍。
-	long := *tr
-	long.Rounds = []retrieval.SearchRound{
-		{Query: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Ecosystem: "python"},
-		{Query: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", Ecosystem: "javascript"},
-		{Query: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", Ecosystem: "go"},
-	}
-	body2 := testReviewBody(&long, "自造依据：无候选。", verdicts)
-	if n := len([]rune(body2)); n > 720 {
-		t.Fatalf("超长输入下审阅体 %d rune，仍超出 720 上限", n)
-	}
-	head2 := string([]rune(body2)[:min(660, len([]rune(body2)))])
-	for _, v := range verdicts {
-		if !strings.Contains(head2, v.Name) || !strings.Contains(head2, v.Expect) {
-			t.Fatalf("超长输入下前 660 rune 缺逐条核验行：%q", v.Name)
-		}
 	}
 }
 

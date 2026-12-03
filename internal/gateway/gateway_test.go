@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
+	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -24,11 +26,11 @@ type recorder struct {
 	got []string
 }
 
-func (r *recorder) handle(e Envelope) Outcome {
+func (r *recorder) handle(e Envelope) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.got = append(r.got, e.TaskID)
-	return Outcome{State: OutcomeDone}
+	return "done"
 }
 
 func (r *recorder) list() []string {
@@ -164,9 +166,12 @@ func TestReceiptFileNameFormat(t *testing.T) {
 		ents, _ := os.ReadDir(filepath.Join(dir, "receipts"))
 		if len(ents) == 1 {
 			name := ents[0].Name()
-			// <毫秒时间戳>-<随机3字节hex>.json
-			if len(name) != len("1700000000000-abcdef.json") {
-				t.Fatalf("receipt name = %q, want <millis>-<6hex>.json", name)
+			// G2-23 号：<毫秒时间戳>-<task_id>-<随机3字节hex>.json
+			if name != "" && len(name) != len("1700000000000-t9-abcdef.json") {
+				t.Fatalf("receipt name = %q, want <millis>-t9-<6hex>.json", name)
+			}
+			if !strings.Contains(name, "-t9-") {
+				t.Fatalf("receipt name = %q, want task_id t9 in name", name)
 			}
 			return
 		}
@@ -390,19 +395,19 @@ func TestDualLane(t *testing.T) {
 	release := make(chan struct{})
 	var mu sync.Mutex
 	var order []string
-	handler := func(e Envelope) Outcome {
+	handler := func(e Envelope) string {
 		if e.TaskID == "long" {
 			select {
 			case started <- struct{}{}:
 			default:
 			}
 			<-release // 长活一直堵着，直到测试放行
-			return Outcome{State: OutcomeDone}
+			return "done"
 		}
 		mu.Lock()
 		order = append(order, e.TaskID)
 		mu.Unlock()
-		return Outcome{State: OutcomeDone}
+		return "done"
 	}
 	gw := New(cfg, l, handler)
 	gw.Start()
@@ -458,16 +463,16 @@ func TestDualLaneMigration(t *testing.T) {
 	release := make(chan struct{})
 	var mu sync.Mutex
 	var done []string
-	handler := func(e Envelope) Outcome {
+	handler := func(e Envelope) string {
 		if e.TaskID == "short3" {
 			mu.Lock()
 			done = append(done, e.TaskID)
 			mu.Unlock()
-			return Outcome{State: OutcomeDone}
+			return "done"
 		}
 		started <- e.TaskID
 		<-release
-		return Outcome{State: OutcomeDone}
+		return "done"
 	}
 	gw := New(cfg, l, handler)
 	gw.SetLaneMigration(200 * time.Millisecond) // 测试用小阈值
@@ -529,7 +534,7 @@ func TestSweepStale(t *testing.T) {
 	release := make(chan struct{})
 	var mu sync.Mutex
 	calls := 0
-	handler := func(e Envelope) Outcome {
+	handler := func(e Envelope) string {
 		mu.Lock()
 		calls++
 		first := calls == 1
@@ -541,7 +546,7 @@ func TestSweepStale(t *testing.T) {
 			}
 			<-release // 第一次执行一直堵着，模拟超期未确认
 		}
-		return Outcome{State: OutcomeDone}
+		return "done"
 	}
 	gw := New(cfg, l, handler)
 	gw.Start()
@@ -639,279 +644,165 @@ func backdateInboxRow(t *testing.T, dbPath string, id int64, d time.Duration) er
 	return err
 }
 
-// waitInboxStatus 等某任务的行进入指定状态之一（终态断言用，防竞态）。
-func waitInboxStatus(t *testing.T, l *ledger.Ledger, taskID string, want ...string) string {
-	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		for _, s := range want {
-			rows, err := l.ListInboxByStatus(s)
-			if err != nil {
-				t.Fatalf("list %s: %v", s, err)
-			}
-			for _, r := range rows {
-				if r.TaskID == taskID {
-					return s
-				}
-			}
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timeout waiting for task %s in %v", taskID, want)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-}
-
-// TestFinishTerminalStates 是线 A 的四终态收口：handler 报告什么终态，
-// inbox 行就标什么；空终态（执行仍在继续）不标终态、行保持 RUNNING；
-// handler 崩溃一律 FAILED；未知终态一律按 FAILED 处理，绝不默认 DONE。
-func TestFinishTerminalStates(t *testing.T) {
-	cases := []struct {
-		name    string
-		outcome Outcome
-		panic   bool
-		want    string // "" 表示应保持 RUNNING
-	}{
-		{"done", Outcome{State: OutcomeDone}, false, ledger.InboxDone},
-		{"failed", Outcome{State: OutcomeFailed}, false, ledger.InboxFailed},
-		{"rejected", Outcome{State: OutcomeRejected}, false, ledger.InboxRejected},
-		{"still-running", Outcome{}, false, ""},
-		{"unknown", Outcome{State: "BOGUS"}, false, ledger.InboxFailed},
-		{"panic", Outcome{State: OutcomeDone}, true, ledger.InboxFailed},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			dir := t.TempDir()
-			cfg := config.Defaults()
-			cfg.DataDir = dir
-			cfg.MergeWindow = time.Minute
-			cfg.ForcedWake = 3 * time.Minute
-			cfg.Debounce = 50 * time.Millisecond
-			cfg.MaxPending = 100
-			l, err := ledger.Open(filepath.Join(dir, "ledger.db"))
-			if err != nil {
-				t.Fatalf("ledger.Open: %v", err)
-			}
-			defer ledger.Close(l)
-			task := "term-" + c.name
-			handler := func(e Envelope) Outcome {
-				if c.panic {
-					panic("test panic")
-				}
-				return c.outcome
-			}
-			gw := New(cfg, l, handler)
-			gw.Start()
-			defer gw.Stop()
-			srv := httptest.NewServer(gw)
-			defer srv.Close()
-			if code, _ := postEnvelope(t, srv, task, "x"); code != 200 {
-				t.Fatalf("post: got %d", code)
-			}
-			if c.want == "" {
-				// 应保持 RUNNING：等 2 秒，确认没有终态行。
-				time.Sleep(2 * time.Second)
-				for _, s := range []string{ledger.InboxDone, ledger.InboxFailed, ledger.InboxRejected, ledger.InboxTimeout} {
-					rows, err := l.ListInboxByStatus(s)
-					if err != nil {
-						t.Fatalf("list %s: %v", s, err)
-					}
-					for _, r := range rows {
-						if r.TaskID == task {
-							t.Fatalf("未终结的任务不应标 %s", s)
-						}
-					}
-				}
-				rows, err := l.ListInboxByStatus(ledger.InboxRunning)
-				if err != nil || len(rows) != 1 || rows[0].TaskID != task {
-					t.Fatalf("未终结的任务应保持 RUNNING，得到 %+v, err=%v", rows, err)
-				}
-				// 行上应已写 deadline（取走时写）。
-				if rows[0].Deadline == "" {
-					t.Fatal("RUNNING 行应已写 deadline")
-				}
-				return
-			}
-			if got := waitInboxStatus(t, l, task, c.want); got != c.want {
-				t.Fatalf("终态 = %s, want %s", got, c.want)
-			}
-		})
-	}
-}
-
-// TestWatchdogSweep 是线 A 的外部看门狗：超期行置 TIMEOUT 并补发失败回信；
-// 产物已落袋的超期行标 DONE；未超期的行不动；无 deadline 的旧行按
-// updated_ts + 1800 秒兜底。
-func TestWatchdogSweep(t *testing.T) {
+// TestEnqueueReplayKeepsSessionKey 是第二步的重放：带 SessionKey 的
+// InboxRow 重放后 Envelope 里 SessionKey 还在，Source/Text/Seq 等
+// 其他字段也不变。
+func TestEnqueueReplayKeepsSessionKey(t *testing.T) {
 	dir := t.TempDir()
+	cfg := config.Defaults()
+	cfg.DataDir = dir
+	cfg.MergeWindow = time.Minute
+	cfg.ForcedWake = 3 * time.Minute
+	cfg.MaxPending = 100
 	l, err := ledger.Open(filepath.Join(dir, "ledger.db"))
 	if err != nil {
 		t.Fatalf("ledger.Open: %v", err)
 	}
 	defer ledger.Close(l)
 
-	// t-overdue：deadline 已过，无产物 → TIMEOUT + 补发回信。
-	idOverdue, _, err := l.EnqueueInbox(ledger.InboxRecord{SessionID: "s", TaskID: "t-overdue", Text: "x"})
-	if err != nil {
-		t.Fatalf("enqueue overdue: %v", err)
+	rec := &recorder{}
+	gw := New(cfg, l, rec.handle) // 不 Start：直接查内存队列，不走 worker
+	row := ledger.InboxRow{
+		ID: 7, TS: "2026-12-02T00:00:00Z", SessionID: "s",
+		SessionKey: "wecom:door-test-s2", TaskID: "replay-key",
+		Seq: 9, Source: "wecom", Text: "重放带 key", Status: ledger.InboxPending,
 	}
-	// t-overdue-done：deadline 已过，但产物新鲜 → DONE。
-	idDone, _, err := l.EnqueueInbox(ledger.InboxRecord{SessionID: "s", TaskID: "t-overdue-done", Text: "x"})
-	if err != nil {
-		t.Fatalf("enqueue done: %v", err)
+	gw.enqueueReplay(row)
+	gw.mu.Lock()
+	it, ok := gw.pending["replay-key"]
+	gw.mu.Unlock()
+	if !ok {
+		t.Fatal("enqueueReplay 后内存队列里没有 replay-key")
 	}
-	// t-fresh：deadline 在未来 → 不动。
-	idFresh, _, err := l.EnqueueInbox(ledger.InboxRecord{SessionID: "s", TaskID: "t-fresh", Text: "x"})
-	if err != nil {
-		t.Fatalf("enqueue fresh: %v", err)
+	env := it.env
+	if env.SessionKey != "wecom:door-test-s2" {
+		t.Fatalf("重放后 Envelope.SessionKey=%q，want wecom:door-test-s2", env.SessionKey)
 	}
-	// t-legacy：无 deadline，updated_ts 拨到 3 小时前 → 兜底超期 → TIMEOUT。
-	idLegacy, _, err := l.EnqueueInbox(ledger.InboxRecord{SessionID: "s", TaskID: "t-legacy", Text: "x"})
-	if err != nil {
-		t.Fatalf("enqueue legacy: %v", err)
+	if env.TaskID != "replay-key" || env.Text != "重放带 key" || env.Source != "wecom" || env.Seq != 9 || env.TS != "2026-12-02T00:00:00Z" {
+		t.Fatalf("重放后其他字段变了: %+v", env)
 	}
-	// t-blank：deadline 已过，reply.md 只有空白字符 → 不算产物 → TIMEOUT。
-	idBlank, _, err := l.EnqueueInbox(ledger.InboxRecord{SessionID: "s", TaskID: "t-blank", Text: "x"})
-	if err != nil {
-		t.Fatalf("enqueue blank: %v", err)
-	}
-	// t-tolerance：deadline 已过，产物 mtime 比入队时间早 1 秒
-	// （文件系统精度/时钟微调）→ 2 秒容差内仍算新鲜 → DONE。
-	idTolerance, _, err := l.EnqueueInbox(ledger.InboxRecord{SessionID: "s", TaskID: "t-tolerance", Text: "x"})
-	if err != nil {
-		t.Fatalf("enqueue tolerance: %v", err)
-	}
-	for _, id := range []int64{idOverdue, idDone, idFresh, idLegacy, idBlank, idTolerance} {
-		if err := l.MarkInboxRunning(id); err != nil {
-			t.Fatalf("mark RUNNING %d: %v", id, err)
-		}
-	}
-	if err := l.SetInboxDeadline(idOverdue, time.Now().Add(-time.Hour)); err != nil {
-		t.Fatalf("set deadline overdue: %v", err)
-	}
-	if err := l.SetInboxDeadline(idDone, time.Now().Add(-time.Hour)); err != nil {
-		t.Fatalf("set deadline done: %v", err)
-	}
-	if err := l.SetInboxDeadline(idFresh, time.Now().Add(time.Hour)); err != nil {
-		t.Fatalf("set deadline fresh: %v", err)
-	}
-	if err := l.SetInboxDeadline(idBlank, time.Now().Add(-time.Hour)); err != nil {
-		t.Fatalf("set deadline blank: %v", err)
-	}
-	if err := l.SetInboxDeadline(idTolerance, time.Now().Add(-time.Hour)); err != nil {
-		t.Fatalf("set deadline tolerance: %v", err)
-	}
-	if err := backdateInboxRow(t, filepath.Join(dir, "ledger.db"), idLegacy, 3*time.Hour); err != nil {
-		t.Fatalf("backdate legacy: %v", err)
-	}
-	// 给 t-overdue-done 写新鲜产物（入队之后写，mtime 不早于入队时间）。
-	artDir := filepath.Join(dir, "artifacts", "t-overdue-done")
-	if err := os.MkdirAll(artDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(artDir, "reply.md"), []byte("做完了"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	// 给 t-blank 写只有空白字符的 reply.md（不算产物）。
-	blankDir := filepath.Join(dir, "artifacts", "t-blank")
-	if err := os.MkdirAll(blankDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(blankDir, "reply.md"), []byte("\n   \n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	// 给 t-tolerance 写真实产物，再把 mtime 拨到入队时间前 1 秒。
-	tolDir := filepath.Join(dir, "artifacts", "t-tolerance")
-	if err := os.MkdirAll(tolDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(tolDir, "reply.md"), []byte("做完了（容差）"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	rows, err := l.ListInboxByStatus(ledger.InboxRunning)
-	if err != nil {
-		t.Fatalf("list running: %v", err)
-	}
-	var tolTS string
-	for _, r := range rows {
-		if r.TaskID == "t-tolerance" {
-			tolTS = r.TS
-		}
-	}
-	if tolTS == "" {
-		t.Fatal("找不到 t-tolerance 的入队时间")
-	}
-	enqueued, err := time.Parse(time.RFC3339, tolTS)
-	if err != nil {
-		t.Fatalf("parse ts: %v", err)
-	}
-	mtime := enqueued.Add(-time.Second)
-	if err := os.Chtimes(filepath.Join(tolDir, "reply.md"), mtime, mtime); err != nil {
-		t.Fatalf("chtimes tolerance: %v", err)
-	}
-
-	timedOut, recovered, err := WatchdogSweep(l, dir, time.Now())
-	if err != nil {
-		t.Fatalf("WatchdogSweep: %v", err)
-	}
-	if timedOut != 3 || recovered != 2 {
-		t.Fatalf("sweep = (%d timeout, %d recovered), want (3, 2)", timedOut, recovered)
-	}
-	if got := waitInboxStatus(t, l, "t-overdue", ledger.InboxTimeout); got != ledger.InboxTimeout {
-		t.Fatalf("t-overdue 应为 TIMEOUT")
-	}
-	if got := waitInboxStatus(t, l, "t-overdue-done", ledger.InboxDone); got != ledger.InboxDone {
-		t.Fatalf("t-overdue-done 应为 DONE")
-	}
-	if got := waitInboxStatus(t, l, "t-legacy", ledger.InboxTimeout); got != ledger.InboxTimeout {
-		t.Fatalf("t-legacy 应为 TIMEOUT")
-	}
-	if got := waitInboxStatus(t, l, "t-blank", ledger.InboxTimeout); got != ledger.InboxTimeout {
-		t.Fatalf("t-blank（空白产物）应为 TIMEOUT")
-	}
-	if got := waitInboxStatus(t, l, "t-tolerance", ledger.InboxDone); got != ledger.InboxDone {
-		t.Fatalf("t-tolerance（mtime 早 1 秒在容差内）应为 DONE")
-	}
-	rows, err = l.ListInboxByStatus(ledger.InboxRunning)
-	if err != nil || len(rows) != 1 || rows[0].TaskID != "t-fresh" {
-		t.Fatalf("t-fresh 应保持 RUNNING，得到 %+v, err=%v", rows, err)
-	}
-	// 超时回信已补发，内容含 TIMEOUT。
-	b, err := os.ReadFile(filepath.Join(dir, "artifacts", "t-overdue", "reply.md"))
-	if err != nil {
-		t.Fatalf("超时回信未写：%v", err)
-	}
-	if !strings.Contains(string(b), "TIMEOUT") {
-		t.Fatalf("超时回信应含 TIMEOUT，得到 %q", string(b))
-	}
-	// 空白产物已被超时回信替换，内容含 TIMEOUT。
-	b, err = os.ReadFile(filepath.Join(dir, "artifacts", "t-blank", "reply.md"))
-	if err != nil {
-		t.Fatalf("t-blank 超时回信未写：%v", err)
-	}
-	if !strings.Contains(string(b), "TIMEOUT") {
-		t.Fatalf("t-blank 超时回信应含 TIMEOUT，得到 %q", string(b))
-	}
-	// 容差内的产物没被覆盖。
-	b, err = os.ReadFile(filepath.Join(tolDir, "reply.md"))
-	if err != nil || string(b) != "做完了（容差）" {
-		t.Fatalf("容差内产物不应被覆盖，得到 %q, err=%v", string(b), err)
-	}
-	// 新鲜产物没被覆盖。
-	b, err = os.ReadFile(filepath.Join(artDir, "reply.md"))
-	if err != nil || string(b) != "做完了" {
-		t.Fatalf("新鲜产物不应被覆盖，得到 %q, err=%v", string(b), err)
-	}
-	// 账本里应有两行 watchdog_timeout 事件。
-	events, err := l.ListDispatchEvents("t-overdue")
-	if err != nil || len(events) != 1 || events[0].Kind != ledger.DispatchEventWatchdogTimeout {
-		t.Fatalf("t-overdue 超时事件 = %+v, err=%v", events, err)
+	if it.rowID != 7 {
+		t.Fatalf("rowID=%d，want 7（重放行 id 应原样带上）", it.rowID)
 	}
 }
 
-// TestSweepStaleExhausted 是 P0 修复的重排上限：超期 RUNNING 行重排
-// 满 2 次后仍超期，第 3 次扫荡直接置 FAILED 并写失败回信，绝不无限重排。
-func TestSweepStaleExhausted(t *testing.T) {
+// oldInboxTableNoSessionKey 是第二步之前的 inbox_queue 建表（改前
+// schema.sql 原样，无 session_key 列），专用于造旧库测迁移与重放。
+const oldInboxTableNoSessionKey = `
+CREATE TABLE inbox_queue (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts          TEXT    NOT NULL,
+    session_id  TEXT    NOT NULL,
+    task_id     TEXT    NOT NULL,
+    inbound_seq INTEGER NOT NULL DEFAULT 0,
+    source      TEXT    NOT NULL DEFAULT '',
+    text        TEXT    NOT NULL,
+    status      TEXT    NOT NULL,
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    created_ts  TEXT    NOT NULL,
+    updated_ts  TEXT    NOT NULL
+);
+`
+
+// TestReplayOldRowEmptySessionKey 是第二步的旧行重放：没有 session_key
+// 列的旧表 + 一行旧信，Open 补列后走 ReplayInbox 全程不报错；
+// 读出的旧行与重放出的 Envelope.SessionKey 都是空串（按无 key 跑），
+// TaskID/Text/Source/Seq 等其他字段不变。
+func TestReplayOldRowEmptySessionKey(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "ledger.db")
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatalf("sql open: %v", err)
+	}
+	oldRow := oldInboxTableNoSessionKey + `
+INSERT INTO inbox_queue (ts, session_id, task_id, inbound_seq, source, text, status, retry_count, created_ts, updated_ts)
+VALUES ('2026-12-01T00:00:00Z', 's-old', 'old-row', 3, 'wecom', '旧信', 'PENDING', 0, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+`
+	if _, err := db.Exec(oldRow); err != nil {
+		db.Close()
+		t.Fatalf("build old inbox table: %v", err)
+	}
+	db.Close()
+
+	l, err := ledger.Open(path) // 触发迁移：补 session_key 列
+	if err != nil {
+		t.Fatalf("ledger.Open old db: %v", err)
+	}
+	defer ledger.Close(l)
+
+	rows, err := l.ListInboxByStatus(ledger.InboxPending)
+	if err != nil || len(rows) != 1 || rows[0].SessionKey != "" {
+		t.Fatalf("旧行读回 rows=%+v err=%v，want 1 行且 SessionKey 为空", rows, err)
+	}
+
+	cfg := config.Defaults()
+	cfg.DataDir = dir
+	cfg.MergeWindow = time.Minute
+	cfg.ForcedWake = 3 * time.Minute
+	cfg.MaxPending = 100
+	rec := &recorder{}
+	gw := New(cfg, l, rec.handle) // 不 Start：直接查内存队列
+	n, err := gw.ReplayInbox()
+	if err != nil {
+		t.Fatalf("ReplayInbox: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("replayed = %d, want 1", n)
+	}
+	gw.mu.Lock()
+	it, ok := gw.pending["old-row"]
+	gw.mu.Unlock()
+	if !ok {
+		t.Fatal("重放后内存队列里没有 old-row")
+	}
+	env := it.env
+	if env.SessionKey != "" {
+		t.Fatalf("旧行重放后 Envelope.SessionKey=%q，want 空串（按无 key 跑）", env.SessionKey)
+	}
+	if env.TaskID != "old-row" || env.Text != "旧信" || env.Source != "wecom" || env.Seq != 3 {
+		t.Fatalf("旧行重放后其他字段变了: %+v", env)
+	}
+}
+
+// waitInboxStatus 等 inbox 行到指定状态（G1 新测试共用）：
+// handler 跑完、finish 标号都是异步的，轮询等落袋再断言，防竞态。
+func waitInboxStatus(t *testing.T, l *ledger.Ledger, status, taskID string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		rows, err := l.ListInboxByStatus(status)
+		if err != nil {
+			t.Fatalf("ListInboxByStatus(%s): %v", status, err)
+		}
+		for _, r := range rows {
+			if r.TaskID == taskID {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("inbox 行 task=%s 在 5 秒内未到 %s", taskID, status)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// readPlanState 读 data/sessions/<task_id>/plan_state.json 的 status 字段。
+func readPlanState(t *testing.T, dir, taskID string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(dir, "sessions", taskID, "plan_state.json"))
+	if err != nil {
+		t.Fatalf("plan_state.json 应存在：%v", err)
+	}
+	var m map[string]string
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatalf("plan_state.json 应为合法 JSON：%v", err)
+	}
+	return m["status"]
+}
+
+// TestFinishAgentErrorMarksFailed 是 G1-1 号：handler 回 agent_error 时 inbox 行标 FAILED，plan_state 写 FAILED。
+func TestFinishAgentErrorMarksFailed(t *testing.T) {
 	dir := t.TempDir()
 	cfg := config.Defaults()
 	cfg.DataDir = dir
@@ -924,62 +815,573 @@ func TestSweepStaleExhausted(t *testing.T) {
 		t.Fatalf("ledger.Open: %v", err)
 	}
 	defer ledger.Close(l)
-	gw := New(cfg, l, func(e Envelope) Outcome { return Outcome{State: OutcomeDone} })
-	gw.SetDataDir(dir)
+	gw := New(cfg, l, func(e Envelope) string { return "agent_error" })
+	gw.Start()
+	defer gw.Stop()
+	srv := httptest.NewServer(gw)
+	defer srv.Close()
+	if code, _ := postEnvelope(t, srv, "fail1", "boom"); code != 200 {
+		t.Fatalf("post fail1: got %d", code)
+	}
+	waitInboxStatus(t, l, ledger.InboxFailed, "fail1")
+	if st := readPlanState(t, dir, "fail1"); st != "FAILED" {
+		t.Fatalf("plan_state status=%q, want FAILED", st)
+	}
+}
 
-	id, _, err := l.EnqueueInbox(ledger.InboxRecord{SessionID: "s", TaskID: "t-exhausted", Text: "x"})
+// TestFinishPanickedWritesFailureReply 是 G1-6 号：handler 一 panic 就写失败回执、
+// 标 FAILED 且 fail_reason 非空、plan_state 写 FAILED，不重试。
+func TestFinishPanickedWritesFailureReply(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Defaults()
+	cfg.DataDir = dir
+	cfg.MergeWindow = time.Minute
+	cfg.ForcedWake = 3 * time.Minute
+	cfg.Debounce = 50 * time.Millisecond
+	cfg.MaxPending = 100
+	l, err := ledger.Open(filepath.Join(dir, "ledger.db"))
+	if err != nil {
+		t.Fatalf("ledger.Open: %v", err)
+	}
+	defer ledger.Close(l)
+	var logBuf bytes.Buffer
+	oldLog := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(oldLog)
+	gw := New(cfg, l, func(e Envelope) string { panic("测试 panic：模拟崩溃") })
+	gw.Start()
+	defer gw.Stop()
+	srv := httptest.NewServer(gw)
+	defer srv.Close()
+	if code, _ := postEnvelope(t, srv, "panic1", "boom"); code != 200 {
+		t.Fatalf("post panic1: got %d", code)
+	}
+	waitInboxStatus(t, l, ledger.InboxFailed, "panic1")
+	b, err := os.ReadFile(filepath.Join(dir, "artifacts", "panic1", "reply.md"))
+	if err != nil {
+		t.Fatalf("panic 失败回执应落盘：%v", err)
+	}
+	for _, want := range []string{"测试 panic", "请重发一次"} {
+		if !strings.Contains(string(b), want) {
+			t.Fatalf("失败回执应含 %q，实为 %q", want, string(b))
+		}
+	}
+	if !strings.Contains(logBuf.String(), "gateway handler panic") {
+		t.Fatalf("日志应有 gateway handler panic 行，实为 %q", logBuf.String())
+	}
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "ledger.db"))
+	if err != nil {
+		t.Fatalf("sql open: %v", err)
+	}
+	defer db.Close()
+	var reason string
+	if err := db.QueryRow(`SELECT fail_reason FROM inbox_queue WHERE task_id = ?`, "panic1").Scan(&reason); err != nil {
+		t.Fatalf("查 fail_reason: %v", err)
+	}
+	if strings.TrimSpace(reason) == "" {
+		t.Fatal("fail_reason 应非空")
+	}
+	if st := readPlanState(t, dir, "panic1"); st != "FAILED" {
+		t.Fatalf("plan_state status=%q, want FAILED", st)
+	}
+}
+
+// TestProcessLanePanicsDirectly 是 G1-6 号的直接打法：包内单测直接调 processLane，
+// 传一个必 panic 的 handler → 失败回执落盘、inbox 行 FAILED 且 fail_reason 非空、
+// plan_state 写 FAILED，不重试（retry_count 保持 0）。
+func TestProcessLanePanicsDirectly(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Defaults()
+	cfg.DataDir = dir
+	cfg.MergeWindow = time.Minute
+	cfg.ForcedWake = 3 * time.Minute
+	cfg.Debounce = 50 * time.Millisecond
+	cfg.MaxPending = 100
+	l, err := ledger.Open(filepath.Join(dir, "ledger.db"))
+	if err != nil {
+		t.Fatalf("ledger.Open: %v", err)
+	}
+	defer ledger.Close(l)
+	gw := New(cfg, l, func(e Envelope) string { panic("直接调 processLane：模拟崩溃") })
+	gw.SetSession("test-session")
+	id, _, err := l.EnqueueInbox(ledger.InboxRecord{SessionID: "test-session", TaskID: "panic2", Text: "boom"})
 	if err != nil {
 		t.Fatalf("enqueue: %v", err)
 	}
-	// 两次重排都走扫荡本身（重排事件由 sweepStale 的 recordRequeue 记账）：
-	// 回到 RUNNING 再拨早时间，扫荡应重排并把 retry_count +1。
-	for want := 1; want <= ledger.MaxInboxRequeues; want++ {
-		if err := l.MarkInboxRunning(id); err != nil {
-			t.Fatalf("mark RUNNING: %v", err)
-		}
-		if err := backdateInboxRow(t, filepath.Join(dir, "ledger.db"), id, 3*time.Hour); err != nil {
-			t.Fatalf("backdate: %v", err)
-		}
-		gw.sweepStale()
-		rows, err := l.ListInboxByStatus(ledger.InboxPending)
-		if err != nil || len(rows) != 1 || rows[0].RetryCount != want {
-			t.Fatalf("第 %d 次扫荡后应为 PENDING 且 retry_count=%d，得到 %+v, err=%v", want, want, rows, err)
-		}
-	}
-	// 第 3 次超期：回到 RUNNING 再拨早，扫荡应置 FAILED 而不是重排。
 	if err := l.MarkInboxRunning(id); err != nil {
 		t.Fatalf("mark RUNNING: %v", err)
 	}
-	if err := backdateInboxRow(t, filepath.Join(dir, "ledger.db"), id, 3*time.Hour); err != nil {
-		t.Fatalf("backdate: %v", err)
+	// 直接调 processLane 须先占 Fast 槽位并 Add(1)：tryDispatch 平时做这两步，
+	// processLane 完成时会在 Fast 路径上释放槽位并 Done，缺了就会永远等。
+	gw.fastSem <- struct{}{}
+	gw.inflight.Add(1)
+	gw.processLane(&pendingItem{env: Envelope{TaskID: "panic2", Text: "boom"}, rowID: id, running: true})
+	rows, err := l.ListInboxByStatus(ledger.InboxFailed)
+	if err != nil || len(rows) != 1 || rows[0].TaskID != "panic2" {
+		t.Fatalf("inbox FAILED 行=%+v err=%v, want panic2 一行", rows, err)
 	}
-	gw.sweepStale()
-	if got := waitInboxStatus(t, l, "t-exhausted", ledger.InboxFailed); got != ledger.InboxFailed {
-		t.Fatalf("重排耗尽应为 FAILED")
-	}
-	// 失败回信已写，内容含 FAILED。
-	b, err := os.ReadFile(filepath.Join(dir, "artifacts", "t-exhausted", "reply.md"))
+	b, err := os.ReadFile(filepath.Join(dir, "artifacts", "panic2", "reply.md"))
 	if err != nil {
-		t.Fatalf("耗尽失败回信未写：%v", err)
+		t.Fatalf("panic 失败回执应落盘：%v", err)
 	}
-	if !strings.Contains(string(b), "FAILED") {
-		t.Fatalf("耗尽失败回信应含 FAILED，得到 %q", string(b))
+	if !strings.Contains(string(b), "直接调 processLane") || !strings.Contains(string(b), "请重发一次") {
+		t.Fatalf("失败回执应含 panic 摘要与重发提示，实为 %q", string(b))
 	}
-	// 记账：恰好 2 行重排 + 1 行耗尽，没有第 3 次重排。
-	rows, err := l.ListExecutions("t-exhausted", 10)
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "ledger.db"))
 	if err != nil {
-		t.Fatalf("ListExecutions: %v", err)
+		t.Fatalf("sql open: %v", err)
 	}
-	requeues, exhausted := 0, 0
-	for _, r := range rows {
-		if r.ToolID == "watchdog-requeue" {
-			requeues++
+	defer db.Close()
+	var reason string
+	var retry int
+	if err := db.QueryRow(`SELECT fail_reason, retry_count FROM inbox_queue WHERE task_id = ?`, "panic2").Scan(&reason, &retry); err != nil {
+		t.Fatalf("查 fail_reason: %v", err)
+	}
+	if strings.TrimSpace(reason) == "" {
+		t.Fatal("fail_reason 应非空")
+	}
+	if retry != 0 {
+		t.Fatalf("panic 不重试，retry_count=%d", retry)
+	}
+	if st := readPlanState(t, dir, "panic2"); st != "FAILED" {
+		t.Fatalf("plan_state status=%q, want FAILED", st)
+	}
+}
+
+// TestFinishSuccessWritesPlanStateDone 是 G1-7 号：正常任务跑完 inbox 行 DONE，plan_state 写 DONE。
+func TestFinishSuccessWritesPlanStateDone(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Defaults()
+	cfg.DataDir = dir
+	cfg.MergeWindow = time.Minute
+	cfg.ForcedWake = 3 * time.Minute
+	cfg.Debounce = 50 * time.Millisecond
+	cfg.MaxPending = 100
+	l, err := ledger.Open(filepath.Join(dir, "ledger.db"))
+	if err != nil {
+		t.Fatalf("ledger.Open: %v", err)
+	}
+	defer ledger.Close(l)
+	gw := New(cfg, l, func(e Envelope) string { return "done" })
+	gw.Start()
+	defer gw.Stop()
+	srv := httptest.NewServer(gw)
+	defer srv.Close()
+	if code, _ := postEnvelope(t, srv, "ok1", "hi"); code != 200 {
+		t.Fatalf("post ok1: got %d", code)
+	}
+	waitInboxStatus(t, l, ledger.InboxDone, "ok1")
+	if st := readPlanState(t, dir, "ok1"); st != "DONE" {
+		t.Fatalf("plan_state status=%q, want DONE", st)
+	}
+}
+
+// TestBlankTextRejected 是 G1-11 号：空白文本回 400，不进账本。
+func TestBlankTextRejected(t *testing.T) {
+	gw, _, dir := newTestGateway(t, time.Minute, 3*time.Minute, 100)
+	srv := httptest.NewServer(gw)
+	defer srv.Close()
+	if code, _ := postEnvelope(t, srv, "blank1", "   \n"); code != http.StatusBadRequest {
+		t.Fatalf("blank text: got %d, want 400", code)
+	}
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "ledger.db"))
+	if err != nil {
+		t.Fatalf("sql open: %v", err)
+	}
+	defer db.Close()
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM inbox_queue`).Scan(&n); err != nil {
+		t.Fatalf("count inbox: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("空白文本不应进账本，inbox 行数=%d", n)
+	}
+}
+
+// TestStaleThresholdFormula 是 G2-13 号：阈值必须是 3000 秒，
+// 算式 = DefaultTimeBudget(900 秒) + MaxTimeout(1800 秒) + 300 秒缓冲。
+func TestStaleThresholdFormula(t *testing.T) {
+	if staleThreshold != 3000*time.Second {
+		t.Fatalf("staleThreshold = %v, want 3000s (900 + 1800 + 300)", staleThreshold)
+	}
+}
+
+// TestMergeKeepsAppendedText 是 G2-23 号：同 task_id 在合并窗口内追加的信，
+// 文本要拼进执行时拿到的 env.Text；回执文件名要带 task_id。
+func TestMergeKeepsAppendedText(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Defaults()
+	cfg.DataDir = dir
+	cfg.MergeWindow = 2 * time.Second
+	cfg.ForcedWake = 5 * time.Second
+	cfg.MaxPending = 100
+	l, err := ledger.Open(filepath.Join(dir, "ledger.db"))
+	if err != nil {
+		t.Fatalf("ledger.Open: %v", err)
+	}
+	defer ledger.Close(l)
+	var mu sync.Mutex
+	var got []string
+	handler := func(e Envelope) string {
+		mu.Lock()
+		got = append(got, e.Text)
+		mu.Unlock()
+		return "done"
+	}
+	gw := New(cfg, l, handler)
+	gw.Start()
+	defer gw.Stop()
+	srv := httptest.NewServer(gw)
+	defer srv.Close()
+	if code, r := postEnvelope(t, srv, "t1", "first"); code != 200 || r.Merged {
+		t.Fatalf("first t1: code=%d merged=%v", code, r.Merged)
+	}
+	if code, r := postEnvelope(t, srv, "t1", "second"); code != 200 || !r.Merged {
+		t.Fatalf("second t1: code=%d merged=%v, want merged", code, r.Merged)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		mu.Lock()
+		n := len(got)
+		mu.Unlock()
+		if n == 1 {
+			break
 		}
-		if r.ToolID == "watchdog-requeue-exhausted" {
-			exhausted++
+		if time.Now().After(deadline) {
+			t.Fatalf("timeout waiting for handler, got %d calls", n)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	mu.Lock()
+	text := got[0]
+	mu.Unlock()
+	if !strings.Contains(text, "first") || !strings.Contains(text, "second") {
+		t.Fatalf("handler text = %q, want both first and second", text)
+	}
+	if !strings.Contains(text, "[60 秒内追加的消息]") {
+		t.Fatalf("handler text = %q, want append header", text)
+	}
+	ents, err := os.ReadDir(filepath.Join(dir, "receipts"))
+	if err != nil || len(ents) != 1 {
+		t.Fatalf("receipt files = %d, err = %v", len(ents), err)
+	}
+	if !strings.Contains(ents[0].Name(), "-t1-") {
+		t.Fatalf("receipt name = %q, want task_id t1 in name", ents[0].Name())
+	}
+}
+
+// TestEnqueueRejectsWhileRunning 是 G2-14 号 b：取走后同 task_id 再投，
+// 不建新行、不并发，回 merged:true；finish 注销后才能再投。
+func TestEnqueueRejectsWhileRunning(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Defaults()
+	cfg.DataDir = dir
+	cfg.MergeWindow = time.Minute
+	cfg.ForcedWake = 3 * time.Minute
+	cfg.MaxPending = 100
+	l, err := ledger.Open(filepath.Join(dir, "ledger.db"))
+	if err != nil {
+		t.Fatalf("ledger.Open: %v", err)
+	}
+	defer ledger.Close(l)
+	gw := New(cfg, l, func(e Envelope) string { return "done" })
+	ts := time.Now().UTC().Format(time.RFC3339)
+	merged, full, err := gw.enqueue(Envelope{TaskID: "run1", Text: "first", Source: "test", TS: ts})
+	if err != nil || merged || full {
+		t.Fatalf("first enqueue: merged=%v full=%v err=%v", merged, full, err)
+	}
+	gw.mu.Lock()
+	it := gw.take("run1")
+	gw.mu.Unlock()
+	if it == nil {
+		t.Fatal("take run1: got nil")
+	}
+	merged, _, err = gw.enqueue(Envelope{TaskID: "run1", Text: "second", Source: "test", TS: ts})
+	if err != nil || !merged {
+		t.Fatalf("second enqueue while running: merged=%v err=%v, want merged=true", merged, err)
+	}
+	running, err := l.ListInboxByStatus(ledger.InboxRunning)
+	if err != nil || len(running) != 1 {
+		t.Fatalf("running rows = %+v, err = %v, want exactly one (no new row)", running, err)
+	}
+	pending, err := l.ListInboxByStatus(ledger.InboxPending)
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("pending rows = %+v, err = %v, want none", pending, err)
+	}
+	gw.finish(it, false)
+	merged, _, err = gw.enqueue(Envelope{TaskID: "run1", Text: "third", Source: "test", TS: ts})
+	if err != nil || merged {
+		t.Fatalf("third enqueue after finish: merged=%v err=%v, want new row", merged, err)
+	}
+}
+
+// TestRunningDeregisteredOnPanic 是 G2-14 号 b：handler panic 时 finish
+// 仍被调到，running 登记必须注销，否则同 task_id 永远投不进来。
+func TestRunningDeregisteredOnPanic(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Defaults()
+	cfg.DataDir = dir
+	cfg.MergeWindow = time.Minute
+	cfg.ForcedWake = 3 * time.Minute
+	cfg.MaxPending = 100
+	l, err := ledger.Open(filepath.Join(dir, "ledger.db"))
+	if err != nil {
+		t.Fatalf("ledger.Open: %v", err)
+	}
+	defer ledger.Close(l)
+	gw := New(cfg, l, func(e Envelope) string { panic("boom-test") })
+	ts := time.Now().UTC().Format(time.RFC3339)
+	if _, _, err := gw.enqueue(Envelope{TaskID: "p1", Text: "x", Source: "test", TS: ts}); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	gw.mu.Lock()
+	it := gw.take("p1")
+	gw.mu.Unlock()
+	if it == nil {
+		t.Fatal("take p1: got nil")
+	}
+	// 直接调 processLane 须先占 Fast 槽位并 Add(1)：tryDispatch 平时做这两步。
+	gw.fastSem <- struct{}{}
+	gw.inflight.Add(1)
+	gw.processLane(it) // 同步跑完：panic → finish
+	gw.mu.Lock()
+	_, still := gw.running["p1"]
+	gw.mu.Unlock()
+	if still {
+		t.Fatal("running still has p1 after panic finish, want deregistered")
+	}
+	failed, err := l.ListInboxByStatus(ledger.InboxFailed)
+	if err != nil || len(failed) != 1 {
+		t.Fatalf("failed rows = %+v, err = %v, want exactly one", failed, err)
+	}
+}
+
+// TestPutBackMergesOldText 是 G2-14 号 a：putBack 丢旧条之前，旧信原文
+// 追加进新项、merged 计数并进新项；旧行标 FAILED 且 fail_reason 写清并入的新行。
+func TestPutBackMergesOldText(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Defaults()
+	cfg.DataDir = dir
+	l, err := ledger.Open(filepath.Join(dir, "ledger.db"))
+	if err != nil {
+		t.Fatalf("ledger.Open: %v", err)
+	}
+	defer ledger.Close(l)
+	gw := New(cfg, l, func(e Envelope) string { return "done" })
+	idOld, _, err := l.EnqueueInbox(ledger.InboxRecord{SessionID: "s", TaskID: "t1", Seq: 1, Text: "old"})
+	if err != nil {
+		t.Fatalf("enqueue old: %v", err)
+	}
+	idNew, _, err := l.EnqueueInbox(ledger.InboxRecord{SessionID: "s", TaskID: "t1", Seq: 2, Text: "new"})
+	if err != nil {
+		t.Fatalf("enqueue new: %v", err)
+	}
+	if err := l.MarkInboxRunning(idOld); err != nil {
+		t.Fatalf("mark old RUNNING: %v", err)
+	}
+	newIt := &pendingItem{env: Envelope{TaskID: "t1", Text: "new"}, firstSeen: time.Now(), seq: 2, rowID: idNew}
+	oldIt := &pendingItem{env: Envelope{TaskID: "t1", Text: "old"}, firstSeen: time.Now(), seq: 1, rowID: idOld, merged: 2, running: true}
+	gw.mu.Lock()
+	gw.pending["t1"] = newIt
+	gw.order = []string{"t1"}
+	gw.running["t1"] = oldIt
+	gw.mu.Unlock()
+	gw.putBack(oldIt)
+	if len(newIt.appendedTexts) != 1 || newIt.appendedTexts[0] != "old" {
+		t.Fatalf("new appendedTexts = %q, want [old]", newIt.appendedTexts)
+	}
+	if newIt.merged != 2 {
+		t.Fatalf("new merged = %d, want 2 (old count carried over)", newIt.merged)
+	}
+	gw.mu.Lock()
+	_, still := gw.running["t1"]
+	gw.mu.Unlock()
+	if still {
+		t.Fatal("running still has t1 after putBack discard, want deregistered")
+	}
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "ledger.db"))
+	if err != nil {
+		t.Fatalf("sql open: %v", err)
+	}
+	defer db.Close()
+	var status, reason string
+	if err := db.QueryRow(`SELECT status, fail_reason FROM inbox_queue WHERE id = ?`, idOld).Scan(&status, &reason); err != nil {
+		t.Fatalf("query old row: %v", err)
+	}
+	if status != "FAILED" || reason != fmt.Sprintf("putBack merged into %d", idNew) {
+		t.Fatalf("old row status=%q fail_reason=%q, want FAILED / putBack merged into %d", status, reason, idNew)
+	}
+}
+
+// TestTaskIDTooLongRejected 是 050 号：wake 入口对超长 task_id（>200 字符）
+// 直接回 400，不建目录、不进账本；200 字符整正常通过。
+func TestTaskIDTooLongRejected(t *testing.T) {
+	gw, _, dir := newTestGateway(t, 2*time.Second, 5*time.Second, 100)
+	srv := httptest.NewServer(gw)
+	defer srv.Close()
+	long282 := strings.Repeat("x", 282)
+	if code, _ := postEnvelope(t, srv, long282, "hi"); code != http.StatusBadRequest {
+		t.Fatalf("282-char task_id: got %d, want 400", code)
+	}
+	if code, _ := postEnvelope(t, srv, strings.Repeat("x", 201), "hi"); code != http.StatusBadRequest {
+		t.Fatalf("201-char task_id: got %d, want 400", code)
+	}
+	// 超长 id 不进账本、不建目录。
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "ledger.db"))
+	if err != nil {
+		t.Fatalf("sql open: %v", err)
+	}
+	defer db.Close()
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM inbox_queue WHERE task_id = ?`, long282).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("long task rows = %d, err = %v, want 0", n, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "sessions", long282)); !os.IsNotExist(err) {
+		t.Fatalf("sessions dir for long task_id exists, want none (err=%v)", err)
+	}
+	// 200 字符整：正常通过并最终 DONE。
+	task200 := strings.Repeat("y", 200)
+	if code, r := postEnvelope(t, srv, task200, "hi"); code != 200 || r.Merged {
+		t.Fatalf("200-char task_id: code=%d merged=%v, want 200/new", code, r.Merged)
+	}
+	waitInboxStatus(t, gw.led, ledger.InboxDone, task200)
+}
+
+// TestPutBackSpinResendCreatesNewRow 是 G2-14 号 a 的真实路径：X1+X2 合并停放，
+// 取走后 Fast 满走 putBack 自旋；窗口过期后 X3 重发必须建新行、旧文本并进
+// 新项、旧行标 FAILED，不再回 merged:true 丢文本。旧单测 TestPutBackMergesOldText
+// 只靠伪造状态覆盖 putBack 合并分支，本用例走 enqueue/take/putBack 真实函数。
+func TestPutBackSpinResendCreatesNewRow(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Defaults()
+	cfg.DataDir = dir
+	cfg.MergeWindow = 200 * time.Millisecond
+	cfg.ForcedWake = 3 * time.Minute
+	cfg.MaxPending = 100
+	l, err := ledger.Open(filepath.Join(dir, "ledger.db"))
+	if err != nil {
+		t.Fatalf("ledger.Open: %v", err)
+	}
+	defer ledger.Close(l)
+	gw := New(cfg, l, func(e Envelope) string { return "done" })
+	ts := time.Now().UTC().Format(time.RFC3339)
+	// X1 入队，X2 在窗口内合并。
+	if _, _, err := gw.enqueue(Envelope{TaskID: "spin1", Text: "OLD-SPIN", Source: "test", TS: ts}); err != nil {
+		t.Fatalf("enqueue X1: %v", err)
+	}
+	if merged, _, err := gw.enqueue(Envelope{TaskID: "spin1", Text: "PARK-SPIN", Source: "test", TS: ts}); err != nil || !merged {
+		t.Fatalf("enqueue X2: merged=%v err=%v, want merged", merged, err)
+	}
+	// 窗口过期后取走（模拟 Fast 满 → putBack 自旋）。
+	time.Sleep(300 * time.Millisecond)
+	gw.mu.Lock()
+	it := gw.take("spin1")
+	gw.mu.Unlock()
+	if it == nil {
+		t.Fatal("take spin1: got nil")
+	}
+	if !strings.Contains(it.env.Text, "OLD-SPIN") || !strings.Contains(it.env.Text, "PARK-SPIN") {
+		t.Fatalf("taken text = %q, want OLD-SPIN and PARK-SPIN", it.env.Text)
+	}
+	gw.putBack(it)
+	gw.mu.Lock()
+	_, still := gw.running["spin1"]
+	gw.mu.Unlock()
+	if still {
+		t.Fatal("running still has spin1 during putBack spin, want deregistered")
+	}
+	// X3 重发（窗口已过期）：必须建新行，不回 merged。
+	merged, _, err := gw.enqueue(Envelope{TaskID: "spin1", Text: "NEW-SPIN", Source: "test", TS: ts})
+	if err != nil || merged {
+		t.Fatalf("enqueue X3 during spin: merged=%v err=%v, want new row", merged, err)
+	}
+	// 新项里有旧文本与 merged 计数；order 里 task_id 只出现一次。
+	gw.mu.Lock()
+	newIt := gw.pending["spin1"]
+	count := 0
+	for _, oid := range gw.order {
+		if oid == "spin1" {
+			count++
 		}
 	}
-	if requeues != 2 || exhausted != 1 {
-		t.Fatalf("重排行 = %d（want 2），耗尽行 = %d（want 1），rows=%+v", requeues, exhausted, rows)
+	gw.mu.Unlock()
+	if newIt == nil {
+		t.Fatal("pending spin1: got nil after X3")
+	}
+	if len(newIt.appendedTexts) != 1 || !strings.Contains(newIt.appendedTexts[0], "OLD-SPIN") || !strings.Contains(newIt.appendedTexts[0], "PARK-SPIN") {
+		t.Fatalf("new appendedTexts = %q, want old text with both markers", newIt.appendedTexts)
+	}
+	if newIt.merged != 1 {
+		t.Fatalf("new merged = %d, want 1 (X2 count carried over)", newIt.merged)
+	}
+	if count != 1 {
+		t.Fatalf("order has spin1 %d times, want 1", count)
+	}
+	// 账本：旧行 FAILED + fail_reason 指新行；新行 PENDING。
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "ledger.db"))
+	if err != nil {
+		t.Fatalf("sql open: %v", err)
+	}
+	defer db.Close()
+	var oldStatus, reason string
+	if err := db.QueryRow(`SELECT status, fail_reason FROM inbox_queue WHERE task_id = ? ORDER BY id ASC LIMIT 1`, "spin1").Scan(&oldStatus, &reason); err != nil {
+		t.Fatalf("query old row: %v", err)
+	}
+	var newID int64
+	var newStatus string
+	if err := db.QueryRow(`SELECT id, status FROM inbox_queue WHERE task_id = ? ORDER BY id DESC LIMIT 1`, "spin1").Scan(&newID, &newStatus); err != nil {
+		t.Fatalf("query new row: %v", err)
+	}
+	if oldStatus != "FAILED" || reason != fmt.Sprintf("putBack merged into %d", newID) {
+		t.Fatalf("old row status=%q fail_reason=%q, want FAILED / putBack merged into %d", oldStatus, reason, newID)
+	}
+	if newStatus != "PENDING" {
+		t.Fatalf("new row status=%q, want PENDING", newStatus)
+	}
+	// 新项取走跑完：三段文本都在，行变 DONE。
+	gw.mu.Lock()
+	it2 := gw.take("spin1")
+	gw.mu.Unlock()
+	if it2 == nil {
+		t.Fatal("take new spin1: got nil")
+	}
+	if !strings.Contains(it2.env.Text, "OLD-SPIN") || !strings.Contains(it2.env.Text, "PARK-SPIN") || !strings.Contains(it2.env.Text, "NEW-SPIN") {
+		t.Fatalf("final text = %q, want OLD/PARK/NEW markers", it2.env.Text)
+	}
+	gw.finish(it2, false)
+	waitInboxStatus(t, l, ledger.InboxDone, "spin1")
+}
+
+// TestInboxDedupAfterDone 是 G2-24 号附带发现：DONE 之后再投同一 (task_id, seq)
+// 应回 200 merged:true、不建新行、不报 500；PENDING 期重投行为不变；
+// 不同 seq 的新信正常建行。
+func TestInboxDedupAfterDone(t *testing.T) {
+	gw, _, _ := newTestGateway(t, 2*time.Second, 5*time.Second, 100)
+	srv := httptest.NewServer(gw)
+	defer srv.Close()
+	if code, r := postEnvelopeSeq(t, srv, "dupdone", "first", 7); code != 200 || r.Merged {
+		t.Fatalf("first: code=%d merged=%v", code, r.Merged)
+	}
+	// PENDING 期重投：仍 merged:true。
+	if code, r := postEnvelopeSeq(t, srv, "dupdone", "again pending", 7); code != 200 || !r.Merged {
+		t.Fatalf("pending resend: code=%d merged=%v, want merged", code, r.Merged)
+	}
+	// 等 DONE 再重投同一 seq：200 merged:true，不建新行。
+	waitInboxStatus(t, gw.led, ledger.InboxDone, "dupdone")
+	if code, r := postEnvelopeSeq(t, srv, "dupdone", "again done", 7); code != 200 || !r.Merged {
+		t.Fatalf("done resend: code=%d merged=%v, want 200 merged", code, r.Merged)
+	}
+	// 不同 seq 正常建行。
+	if code, r := postEnvelopeSeq(t, srv, "dupdone", "next seq", 8); code != 200 || r.Merged {
+		t.Fatalf("seq 8: code=%d merged=%v, want 200/new", code, r.Merged)
+	}
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(gw.cfg.ResolveDataDir(), "ledger.db"))
+	if err != nil {
+		t.Fatalf("sql open: %v", err)
+	}
+	defer db.Close()
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM inbox_queue WHERE task_id = ?`, "dupdone").Scan(&n); err != nil || n != 2 {
+		t.Fatalf("dupdone rows = %d, err = %v, want 2 (seq 7 + seq 8)", n, err)
 	}
 }

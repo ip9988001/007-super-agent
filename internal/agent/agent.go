@@ -8,14 +8,11 @@
 //     调完把结果喂回去，再决定下一步；
 //   - 记忆摘要（Recall 前 3 条）每轮都带上，工具清单只列可执行条目；
 //   - 代码层兜底不变：工具可调用性（ResolveTool）、参数拼装
-//     （BuildArgv）、产物校验（exit 0 但无输出算失败），
-//     不可逆动作不再过监工（监工已下线；没主人明确指令的先停先报）。
+//     （BuildArgv）、产物校验（exit 0 但无输出算失败）。
 package agent
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -30,8 +27,6 @@ import (
 	"007-super-agent/internal/llm"
 	"007-super-agent/internal/memory"
 	"007-super-agent/internal/registry"
-	"007-super-agent/internal/sanitize"
-	"007-super-agent/internal/session"
 	"007-super-agent/internal/triage"
 )
 
@@ -39,15 +34,14 @@ import (
 // 冻结提示词（A 区，可命中缓存）+ 当轮尾巴，返回模型原话与 token 数。
 type ModelCallFunc func(taskID, frozen, tail string) (reply string, tokensIn, tokensOut int64, err error)
 
-// ModelCallMetaFunc 与 llm.Client.CallTaskWithMeta 同签名：
-// 额外返回 finish_reason（P0-1：length 表示输出被截断，整轮作废）。
-type ModelCallMetaFunc func(taskID, frozen, tail string) (reply, finishReason string, tokensIn, tokensOut int64, err error)
+// ModelCallCarryoverFunc 与 llm.Client.CallTaskCarryover 同签名：
+// 冻结提示词（A 区）+ 换页摘要（A2 区）+ 当轮尾巴。翻新后主循环走这个，
+// 摘要每轮都带上；没接线时（nil）摘要改走 history，不丢内容。
+type ModelCallCarryoverFunc func(taskID, frozen, carryover, tail string) (reply string, tokensIn, tokensOut int64, err error)
 
-// ModelCallToolsFunc 与 llm.Client.CallTaskFull 同签名（P1）：
-// 原生工具调用——tools 声明给模型，history 是结构化对话历史，
-// 返回整条 assistant 消息（正文 + tool_calls）与 finish_reason。
-// 模型不调工具只回正文时，ToolCalls 为空，正文就是它要停下交的答案。
-type ModelCallToolsFunc func(taskID, frozen, tail string, tools []llm.ToolDefinition, history []llm.Message) (llm.Message, string, int64, int64, error)
+// SummarizeFunc 是翻新摘要的模型调用：素材 → 接续摘要正文。
+// 失败返回错误，调用方按降级策略处理，绝不因此杀任务。
+type SummarizeFunc func(ctx context.Context, taskID, material string) (string, error)
 
 // MaxConsecutiveFailures 是“卡住”判定：连续多少轮工具调用失败或无产出，
 // 就认定模型卡住了、停下来综合已有成果。不是步数上限——
@@ -61,100 +55,32 @@ const MaxConsecutiveFailures = 5
 const DefaultMaxIter = 200
 const DefaultTimeBudget = 900 * time.Second
 
-// MaxNoProgressRounds 是执行动态刹车：连续多少轮没有新产出或状态变化，
-// 就停下来交短回执，不许硬撑。比“连续失败”更严：成功但输出与上一轮
-// 一模一样（没拿到新东西）也算无进展。
-const MaxNoProgressRounds = 3
+// MaxRolloverPerRun 是每任务最多翻新次数（防循环护栏）：
+// 峰值水位每超一次阈值翻新一次，最多 2 次；第 3 次超了也不翻，
+// 直接跑完——翻新是省 token 的手段，不是无限续命的口子。
+const MaxRolloverPerRun = 2
 
-// MaxBatchActions 是一轮最多打包的工具调用数（互不依赖的才打包）。
-const MaxBatchActions = 3
+// TailDigestRounds 是摘要失败时的降级口径：取最近 6 轮原文直拼
+// （照三号 tailDigest），截到 6000 字。模型两次都写不出摘要时顶上。
+const TailDigestRounds = 6
 
 // Agent 是主循环：一次 Run 跑完一个多步任务。
 type Agent struct {
-	Call         ModelCallFunc     // 只用 flash（worker 模型），不用 reasoner
-	CallWithMeta ModelCallMetaFunc // 可空：返回 finish_reason；为空时用 Call（finish_reason 为空）
-	// CallWithTools 是 P1 原生工具调用（可空）：非空时 Run 走原生路径
-	// （工具声明给模型、模型回 tool_calls、结果原样回填）；为空时走旧的
-	// 文本 JSON 路径（callModel + parseActions，测试与旧调用方用）。
-	// 生产 main.go 一定接线 CallWithTools，原生路径是唯一生产路径。
-	CallWithTools ModelCallToolsFunc
-	// ToolIDs 是本单派单建议的工具编号（P1）：runAgent 从派单设置，
-	// 用完恢复空值，与 TaskType/StepCap/ShardNo 同一模式。Run 开始时
-	// 按它向模型声明工具（只声明这几把 + expand + 记忆工具），
-	// 模型不用先展开导航就能直接调；派单没给工具时只声明 expand 与记忆工具，
-	// 模型靠展开找工具（回退路径）。
-	ToolIDs []string
-	// MustReadMemories 是本单派单点名的必读记忆编号（2026-11-26 记忆召回整改）：
-	// 前置查到方法/剧本类记忆后写进派单（最多 2 个，只写编号不贴全文）；
-	// Run 开工时由代码直接读全文拼进首轮尾巴，不靠模型自己调 read_memory。
-	// runAgent 从派单设置，用完恢复空值，与 TaskType/StepCap/ShardNo 同一模式。
-	MustReadMemories []string
-	// TaskType 是本单任务类型（P0-3）：execute（默认，动手产出）/
-	// research（只调研，交付报告）。runAgent 从派单设置，用完恢复空值，
-	// 与 StepCap/ShardNo 同一模式；空值按 execute。
-	TaskType   string
-	Reg        *registry.Registry
-	Led        *ledger.Ledger
-	Ex         *executor.Executor
-	DataDir    string // 产物落盘根目录（artifacts/<taskID>/）
-	SessionID  string
-	Forge      *forge.Store  // 第 23 步缺口检测：nil 时关闭
-	MaxIter    int           // 0 时用 DefaultMaxIter（最后防线，不是能力上限）
-	TimeBudget time.Duration // 0 时用 DefaultTimeBudget（时间护栏）
-	// StepCap 是派单步数上限（预估×2，最少 10 步、最多 50 步）；0 时
-	// 用 MaxIter。StepCap 再小也不能突破 900 秒 / 200 步最后外墙。
-	StepCap int
-	// ShardNo 是分片号（第 15 项：0 表示不分片；>0 表示本 Run 是第几片）。
-	// 每片是一个独立 Run，各有自己的 900 秒预算；Run 结束时按片号落盘
-	// Stage 断点，下一片凭 LastStage 续跑。由 runAgent 按派单设置，
-	// 跑完恢复 0（执行是串行的，不影响下一单）。
-	ShardNo int
-	// Mem 是记忆 Store（只读补搜工具 search_memory/read_memory 用；
-	// 为空时两个工具返回“记忆未接线”）。main.go 经 WithMemoryStore
-	// 接线；测试直接赋值。记忆摘要仍走 Run 的 memSummary 参数进首轮，
-	// 与这两个工具互不干扰。
-	Mem *memory.Store
-	// memBudget 是本任务的补搜计数（每任务 search/read 各 3 次）：
-	// Run 开始时新建（reset 点），任务结束即丢弃，新任务清零。
-	// 网关串行 + 派单 worker 单线程，同一时刻只有一个任务在跑；
-	// 计数本身在 memory.SearchBudget 内有锁。
-	memBudget *memory.SearchBudget
-	// PromptHead 是执行宪法文本：New() 时从 data/prompts/executor-AGENTS.md
-	// 加载；为空时 Run 用内置 agentPromptHead 兜底（测试与旧调用方）。
-	PromptHead string
-	// Sess 是会话存盘入口（P2-a）：main.go 接线（d.sess）；为空时
-	// 不做会话存盘（测试可不接线）。只存本步的对话历史与步状态，
-	// 不做压缩、不判回执。
-	Sess *session.Store
-	// RunSessionID / RunStepNo 是本 Run 的会话归属（P2-a）：runAgent
-	// 从派单设置（SessionID/StepNo），用完恢复空值/0，与
-	// TaskType/StepCap/ShardNo 同一模式。RunSessionID 为空或
-	// RunStepNo<=0 时本 Run 不做会话存盘（历史不读不写）。
-	RunSessionID string
-	RunStepNo    int
-	// RunRedoReason 是本 Run 的重干原因（H-1）：runAgent 每 Run 临场
-	// 从派单的 LastRedoReason 设置，用完恢复空值；为空表示不是重干。
-	// 断点续跑首轮靠它把“上次错在哪”告诉模型，否则模型只看旧历史，
-	// 根本不知道自己被打回了。
-	RunRedoReason string
-	// runResumed 是本 Run 是否读回了历史（H-1/方向 b）：Run 内在
-	// LoadMessages 后设置，finishWithAnswer 靠它给 RunResult 打标。
-	runResumed bool
-	// RunPlanStep 是本 Run 是不是多步计划里的一步（H-5）：runAgent
-	// 从派单的 PlanStep 字段设置。计划步的草稿写 step-<n>-reply.md，
-	// 不写顶层 reply.md；单步派单仍写顶层 reply.md。
-	RunPlanStep bool
-}
-
-// replyFileName 是本 Run 的草稿文件名（H-5）：计划步写
-// step-<n>-reply.md（单步草稿，不算整单完成），其余写 reply.md。
-// 看门狗只认顶层 reply.md——计划步的草稿不许出现在顶层，否则
-// 后续步卡住/崩溃后看门狗见新鲜 reply.md 会误把整单标 DONE。
-func (a *Agent) replyFileName() string {
-	if a.RunPlanStep && a.RunStepNo > 0 {
-		return fmt.Sprintf("step-%d-reply.md", a.RunStepNo)
-	}
-	return "reply.md"
+	Call              ModelCallFunc // 只用 flash（worker 模型），不用 reasoner
+	Reg               *registry.Registry
+	Led               *ledger.Ledger
+	Ex                *executor.Executor
+	DataDir           string // 产物落盘根目录（artifacts/<taskID>/）
+	SessionID         string
+	Forge             *forge.Store           // 第 23 步缺口检测：nil 时关闭
+	MaxIter           int                    // 0 时用 DefaultMaxIter（最后防线，不是能力上限）
+	TimeBudget        time.Duration          // 0 时用 DefaultTimeBudget（时间护栏）
+	Mem               *memory.Store          // 记忆库：翻新留底用；nil 时不翻新（只记水位）
+	Summarize         SummarizeFunc          // 翻新摘要调用；nil 时直接走机械降级
+	CallCarryover     ModelCallCarryoverFunc // 带 A2 换页摘要的模型调用；nil 时摘要改走 history
+	RolloverThreshold int64                  // 翻新阈值（累计 token）；<=0 用 memory.RolloverThreshold
+	FileCache         *FileCache             // 跨任务读缓存：nil 时关闭（测试默认关闭）
+	Sessions          *SessionStore          // 跨任务会话存取：nil 时关闭（测试默认关闭）
 }
 
 // Action 是模型每轮的决定：调一个工具，或直接交活。
@@ -165,9 +91,6 @@ type Action struct {
 	Text        string   `json:"text,omitempty"`
 	Category    string   `json:"category,omitempty"`    // expand 用：一级大类
 	Subcategory string   `json:"subcategory,omitempty"` // expand 用：二级子类
-	// ToolCallID 是 P1 原生路径的调用编号：模型 tool_calls 里的 id，
-	// 执行完要按它回填一条 tool 消息；文本路径为空。
-	ToolCallID string `json:"-"`
 }
 
 // stepRecord 是一轮工具调用及其结果，喂给下一轮做决定。
@@ -178,20 +101,22 @@ type stepRecord struct {
 	Status   string
 	Output   string // stdout 末尾（截断后），供模型判断
 	NoOutput bool   // exit 0 但无任何输出：算失败，模型要换招
+	ArtFile  string // 该步全文产物 step-<n>.txt 的路径（没落盘的步骤为空）
+}
+
+// fileCacheEntry 是文件缓存：记录某文件上次被读时的修改时间、大小和步号。
+// 同一任务里再次读到同一文件且 mtime+大小都没变，就只留一行短占位，不再重发内容。
+type fileCacheEntry struct {
+	mtimeNano int64
+	size      int64
+	step      int
 }
 
 // RunResult 是 Run 的交活：最终回复文本 + 任务状态。
-// Status 取值：stopped（模型停下，待网关验货；执行会话自己不标 done）、
-// max_iterations / stalled / agent_error。done 只由 runAgent 的网关验货
-// 通过后才给（见 cmd/super-agent/main.go verifyDelivery）。
 type RunResult struct {
 	ReplyDraft     string
-	Status         string // stopped / max_iterations / agent_error / stalled
+	Status         string // done / partial / max_iterations / agent_error
 	CompletedSteps int
-	ShardNo        int // 本片号（第 15 项：0 表示不分片）
-	// Resumed 是本次执行是否触发了断点续跑（方向 b）：读回了本步历史
-	// 为真；网关靠它决定硬底线①的续跑豁免与 PriorStepCalls 统计。
-	Resumed bool
 }
 
 // agentPromptHead 是主循环的冻结提示词（放 A 区，内容固定才能命中缓存）。
@@ -209,427 +134,27 @@ const agentPromptHead = `你是 007 超级 Agent。按二号的办法做事：�
 - 展开（expand）只是导航，不算干活、不花钱；调工具（tool）才真正干活。展开后看到的列表只在下一轮出现一次，接着挑就行；之后“已跑步骤”里只留一行摘要（带工具 ID），忘了描述可以重新展开。
 - 已经知道 tool_id 时不用展开，直接调工具。
 规则：
-- 记忆优先：如果下面“相关记忆摘要”里已经有这道题的答案或关键结论（比如 wiki 里有现成的逆向方案、踩过的坑），优先用它，只补必要的验证，不要从零重新推导。
+- 记忆优先：如果下面“相关记忆摘要”里已经有这道题的答案或关键结论（比如 wiki 里有现成的逆向方案、踩过的坑），优先用它，只补必要的验证，不要从零重新推导。记忆里有的结论直接引用，不用再去现查；
 - 分析/调研类任务：先调查，再把结论写成一个交付文件（用写文件工具或 python 写到工作目录的 report.md），最后用 action=answer 给出摘要并说明文件在哪。不要只在心里分析、只在对话里说，必须落盘成文，否则等于零交付；
-- 任务做完了就 action=answer，把结果写进 text，不要再调工具（answer 只是请求停下，完成与否由网关验产物决定，不是你自己说了算；没产出就不要交活）；不确定做没做完就再调一个工具确认，不要猜；
-- 一步只调一个工具；tool_id 只能从展开后看到的工具清单里挑，清单外的不许编；不知道调哪个就先展开最可能的大类看看，不要猜 tool_id；
-- 内置只读记忆工具不用展开、直接调（进程内执行）：search_memory（inputs ["查询词"]，可加 mode lexical/semantic/hybrid 与 limit 1–5，返回最多 5 张简介卡片）和 read_memory（inputs ["编号"]，按编号读一篇全文不截断），每个任务各最多 3 次；语义腿当前停用，hybrid 自动退化为词法+全文 BM25；编号用 search_memory 返回的 doc_id，没有编号不要猜。
-- inputs 的每个字符串就是命令行上的一个参数（argv 的一个元素），执行时直接拼在工具名后面、不经过 shell：不要写 shell 语法——不要写管道 |、重定向 > >>、分号 ;、&&、$变量、for 循环、反引号，也不要在 inputs 里再写一遍工具名；需要落盘文件时，把绝对路径当参数传给工具（比如 --out /绝对路径/文件），不要写重定向；路径直接写绝对路径，不要用 $变量缩写；
+- 任务做完了就 action=answer，把结果写进 text，不要再调工具；不确定做没做完就再调一个工具确认，不要猜；
+- 一步只调一个工具；但一个 cap-ops-bash 调用里可以干很多事（循环、管道），算一个工具、一次调用；tool_id 只能从展开后看到的工具清单里挑，清单外的不许编；不知道调哪个就先展开最可能的大类看看，不要猜 tool_id；
+- 批量活先想 bash：如果同一件事要重复做 3 次以上（比如查多个工具、读多个文件、跑多条命令、抓多个网页），先想能不能用 cap-ops-bash 一条命令干完——一条命令里可以写 for 循环、管道、重定向，一次跑完。cap-ops-bash 的 inputs 就是一整条 shell 命令，这是唯一一个 inputs 里能写 shell 语法的工具。命令太长（超过 20 行）或要反复用的，才写成脚本文件再跑；
+- inputs 的每个字符串就是命令行上的一个参数（argv 的一个元素），执行时直接拼在工具名后面、不经过 shell：不要写 shell 语法（cap-ops-bash 除外，它的 inputs 就是一整条 shell 命令）——不要写管道 |、重定向 > >>、分号 ;、&&、$变量、for 循环、反引号，也不要在 inputs 里再写一遍工具名；需要落盘文件时，把绝对路径当参数传给工具（比如 --out /绝对路径/文件），不要写重定向；路径直接写绝对路径，不要用 $变量缩写；
 - 不确定的命令先跑 --help 确认用法，不要编参数（比如 playwright screenshot 没有 --out 这个选项，编了会直接报错）；
 - 抓网页 HTML 时要带全套浏览器请求头（Accept、Accept-Language、Sec-Fetch-* 等），只带 User-Agent 常被回 40 字节空壳或验证页；拿到验证页（Cloudflare Turnstile、验证码、challenge）或空壳时，换反检测工具再抓——camoufox（反检测浏览器）或 scrapling 的 stealthy_fetch（TLS 指纹伪装），不要在空壳上反复试普通抓取；
 - 工具返回失败（exit 非 0、无输出、参数报错）时，先看错误信息换个招再试，不要原样重发同一条命令；同一工具连续失败两次就换别的工具；同一条命令失败了就不要再发一模一样的；
-
+- 引用历史结论、经验、教训时，只引用下面“相关记忆摘要”里有的，不在其中的不要编造。
+- 你改不了自己的配置，也改不了自己代码里的运行参数（比如翻新阈值、开关这类数）；改配置要用户手动改 .env 并重启，遇到这类要求直接说清楚、不要动手改。
 `
 
 // New 建一个主循环。调用方负责把 Call 接到真实模型
 // （生产：llm.New(cfg.WorkerModel, key).CallTask，只用 flash）。
-// PromptHead 从 data/prompts/executor-AGENTS.md 加载；文件缺失时
-// 留空，Run 用内置 agentPromptHead 兜底。
 func New(call ModelCallFunc, reg *registry.Registry, led *ledger.Ledger, ex *executor.Executor, dataDir, sessionID string) *Agent {
 	return &Agent{
 		Call: call, Reg: reg, Led: led, Ex: ex,
 		DataDir: dataDir, SessionID: sessionID,
-		MaxIter:    DefaultMaxIter,
-		PromptHead: loadExecutorPrompt(dataDir),
+		MaxIter: DefaultMaxIter,
 	}
-}
-
-// callModel 调一次模型：优先用 CallWithMeta（带 finish_reason），
-// 否则用 Call（finish_reason 为空，不触发截断拦截；测试与旧调用方走这条）。
-func (a *Agent) callModel(taskID, frozen, tail string) (reply, finishReason string, err error) {
-	if a.CallWithMeta != nil {
-		r, fr, _, _, err := a.CallWithMeta(taskID, frozen, tail)
-		return r, fr, err
-	}
-	r, _, _, err := a.Call(taskID, frozen, tail)
-	return r, "", err
-}
-
-// finishWithAnswer 是模型请求停下时的收尾（P0-2，文本 answer 与原生
-// 无工具调用共用）：answer 不是完成，执行会话不给自己盖完成章，
-// 只把草稿落盘（计划步写 step-<n>-reply.md，其余写 reply.md，
-// 见 replyFileName）并返回 stopped；完成与否由 runAgent 的
-// 网关验货决定（验产物/验账本），验过才标 done。
-// 调研任务光一句短答不算交付：没有 report.md 就先综合一份。
-func (a *Agent) finishWithAnswer(ctx context.Context, taskID, taskText, memSummary string, history []stepRecord, artDir, text string, completed int) (*RunResult, error) {
-	// 调查类任务：光一句短答不算交付，没有 report.md 就先综合一份。
-	if a.needsReport(taskID, history) {
-		report, serr := a.synthesize(ctx, taskID, taskText, memSummary, history, artDir)
-		if serr != nil {
-			log.Printf("agent task=%s synthesize: %v", taskID, serr)
-		} else {
-			a.detectGapsAtEnd(taskID, taskText, history, true)
-			a.checkpointShard(taskID, artDir)
-			return &RunResult{ReplyDraft: report, Status: "stopped", CompletedSteps: completed, ShardNo: a.ShardNo, Resumed: a.runResumed}, nil
-		}
-	}
-	// 出站硬扫描：answer 原文直接落盘（计划步写 step-<n>-reply.md，
-	// 其余写 reply.md，见 replyFileName）并作为 ReplyDraft 回传。
-	text, n, blocked := sanitize.ScrubOutbound(text)
-	if n > 0 || blocked {
-		log.Printf("agent task=%s 出站脱敏：掩码 %d 处，整封拦截=%v", taskID, n, blocked)
-	}
-	if err := os.WriteFile(filepath.Join(artDir, a.replyFileName()), []byte(text), 0o600); err != nil {
-		return nil, fmt.Errorf("agent: 写 %s 失败: %w", a.replyFileName(), err)
-	}
-	a.detectGapsAtEnd(taskID, taskText, history, true)
-	a.checkpointShard(taskID, artDir)
-	return &RunResult{ReplyDraft: text, Status: "stopped", CompletedSteps: completed, ShardNo: a.ShardNo, Resumed: a.runResumed}, nil
-}
-
-// loadExecutorPrompt 读执行宪法文件（定稿：讨论六 + 讨论七修订）。
-// 文件缺失返回空串，调用方用内置 agentPromptHead 兜底并记日志。
-func loadExecutorPrompt(dataDir string) string {
-	p := filepath.Join(dataDir, "prompts", "executor-AGENTS.md")
-	b, err := os.ReadFile(p)
-	if err != nil {
-		log.Printf("agent: 读执行宪法 %s 失败，用内置提示词兜底: %v", p, err)
-		return ""
-	}
-	return string(b)
-}
-
-// WithMemoryStore 接入记忆 Store（只读补搜工具用），链式调用。
-func (a *Agent) WithMemoryStore(s *memory.Store) *Agent {
-	a.Mem = s
-	return a
-}
-
-// injectMustReadMemories 把必读记忆的全文读出来拼进记忆摘要
-// （2026-11-26 记忆召回整改）：前置在派单 must_read_memories 里
-// 点名的记忆编号（最多 2 个），执行开工时由代码直接调 ReadMemory
-// 读全文，不靠模型自己调工具。读到的全文拼在摘要后面进首轮尾巴；
-// 读不到（无编号/无记忆库/超限）只记日志，不阻塞任务。
-// 每次读都记进 budget（与模型自己调 read_memory 同一个 3 次上限）。
-func injectMustReadMemories(mem *memory.Store, budget *memory.SearchBudget, ids []string, summary string) string {
-	if len(ids) == 0 || mem == nil {
-		return summary
-	}
-	var b strings.Builder
-	b.WriteString(summary)
-	for i, id := range ids {
-		if i >= 2 {
-			break
-		}
-		id = strings.TrimSpace(id)
-		if id == "" {
-			continue
-		}
-		text, note, err := mem.ReadMemory(budget, id)
-		if err != nil {
-			log.Printf("agent must_read_memories 读 %q 失败: %v", id, err)
-			continue
-		}
-		if note != "" {
-			// 超限时 text 为空、note 是提示：不再继续读。
-			log.Printf("agent must_read_memories 读 %q 被限: %s", id, note)
-			break
-		}
-		if strings.TrimSpace(text) == "" {
-			continue
-		}
-		if b.Len() > 0 && !strings.HasSuffix(b.String(), "\n") {
-			b.WriteString("\n")
-		}
-		fmt.Fprintf(&b, "必读记忆全文（%s）：\n%s\n", id, text)
-	}
-	return b.String()
-}
-
-// runMemoryTool 在进程内执行一个只读补搜工具（search_memory /
-// read_memory），返回与 executor.Result 同形的执行结果，供主循环
-// 共用产物落盘 + history 记账的尾巴。只读、无不可逆动作，不走
-// executor、不走监工、不记 execution_ledger（记账在召回账本，
-// 见 front.doRecall / memorySummary 的 RecordRecall）；失败时
-// ExitCode=1、Status="failure"，模型看到错误换招再试。
-// 次数由 a.memBudget 按任务计（Run 开始时新建，见 Run）。
-func (a *Agent) runMemoryTool(act Action) *executor.Result {
-	fail := func(msg string) *executor.Result {
-		return &executor.Result{TaskID: "", ToolID: act.ToolID, ExitCode: 1, Status: "failure", StdoutTail: msg, StdoutFull: msg, ErrHead: msg}
-	}
-	if a.Mem == nil {
-		return fail("记忆未接线：search_memory/read_memory 不可用")
-	}
-	if a.memBudget == nil {
-		a.memBudget = &memory.SearchBudget{}
-	}
-	switch act.ToolID {
-	case "search_memory":
-		query, mode, limit := memory.ParseSearchMemoryInputs(act.Inputs)
-		cards, note, err := a.Mem.SearchMemory(a.memBudget, query, mode, limit)
-		if err != nil {
-			// L-1：记具体 err（cf-012 的 search_memory exit=1 查不到
-			// 原因就是没记日志）；失败仍是 exit=1。
-			log.Printf("agent search_memory 失败: query=%q err=%v", query, err)
-			return fail("search_memory 失败：" + err.Error())
-		}
-		var b strings.Builder
-		if note != "" {
-			b.WriteString(note + "\n")
-		}
-		if len(cards) == 0 && note == "" {
-			// 0 条匹配是成功（exit=0），不是失败：明确告诉模型
-			// 没找到，别让它当成错误重查。
-			b.WriteString("未找到相关记忆\n")
-		}
-		for _, c := range cards {
-			b.WriteString(c.Display() + "\n")
-		}
-		// 读全文提示（2026-11-26 记忆召回整改）：卡片只有一句话简介，
-		// 不含具体步骤和踩坑点，动手前要调 read_memory 读全文。
-		if len(cards) > 0 {
-			b.WriteString("以上仅为简介卡片，动手前请调用 read_memory(doc_id) 读取完整正文\n")
-		}
-		text := strings.TrimSpace(b.String())
-		return &executor.Result{ToolID: act.ToolID, ExitCode: 0, Status: "success", StdoutTail: text, StdoutFull: text}
-	case "read_memory":
-		docID := memory.ParseReadMemoryInputs(act.Inputs)
-		text, note, err := a.Mem.ReadMemory(a.memBudget, docID)
-		if err != nil {
-			// L-1：记具体 err。
-			log.Printf("agent read_memory 失败: doc=%q err=%v", docID, err)
-			return fail("read_memory 失败：" + err.Error())
-		}
-		// 超限时 text 为空、note 是提示：当作一次成功调用回显
-		// （模型看到提示就知道不用再调），不算失败。
-		if note != "" {
-			return &executor.Result{ToolID: act.ToolID, ExitCode: 0, Status: "success", StdoutTail: note, StdoutFull: note}
-		}
-		return &executor.Result{ToolID: act.ToolID, ExitCode: 0, Status: "success", StdoutTail: text, StdoutFull: text}
-	default:
-		return fail("未知内置工具 " + act.ToolID)
-	}
-}
-
-// executorActionFormat 是执行会话的机器输出格式（不进宪法文件，
-// 宪法只写规矩，格式由代码定）：JSON 动作格式 + 三层懒加载机制 +
-// inputs / shell 规则。冻结提示词 = 宪法文本 + 本段 + 大类清单。
-const executorActionFormat = `只输出一个 JSON 对象，不要任何解释、不要 markdown 代码围栏。对象格式三选一：
-{"action":"expand","category":"fetch"}
-{"action":"expand","category":"fetch","subcategory":"browser"}
-{"action":"tool","tool_id":"cap-fetch-curl-jq","inputs":["-sS","-L","https://example.com"]}
-{"action":"answer","text":"……（任务的最终回复，直接写给用户）"}
-一轮可打包最多 3 个互不依赖的 tool/expand 动作（发一个 JSON 数组）；answer 必须单独发；删东西、发东西、花钱永不打包，一次只发一件。
-工具是三层懒加载，不是一次全摊开：
-- 第一级（下面只列 9 个大类）：先定大类。不知道用哪个大类，就挑最可能的一个展开看看。
-- 第二级：expand 某大类后，看到它下面的子类（每个一句话说明）与该大类的完整说明，再挑一个子类展开。
-- 第三级：expand 某子类后，看到它下面的工具（每个有完整英文描述），再挑一个工具调。
-- 展开（expand）只是导航，不算干活；调工具（tool）才真正干活。展开后看到的列表只在下一轮出现一次，接着挑就行；之后“已跑步骤”里只留一行摘要（带工具 ID），忘了描述可以重新展开。
-- 已经知道 tool_id 时不用展开，直接调工具。
-内置只读记忆工具（不用展开、不用在工具清单里找，直接调；进程内执行，不走 executor）：
-- {"action":"tool","tool_id":"search_memory","inputs":["查询词"]}
-  只读补搜：返回最多 5 张简介卡片（编号+标题+一句话简介，不含全文）。inputs 可追加 mode（lexical/semantic/hybrid，默认 hybrid）与 limit（1–5，默认 5）。语义腿当前停用，hybrid 自动退化为词法+全文 BM25。每个任务最多调 3 次，第 4 次起返回“次数已用完”，不要再调。
-- {"action":"tool","tool_id":"read_memory","inputs":["W-0001"]}
-  按编号读一篇全文（不截断）。每个任务最多调 3 次。编号用 search_memory 返回的 doc_id；没有编号时不要猜，先 search_memory 再读。
-规则：
-- 记忆优先：如果下面“相关记忆摘要”里已经有这道题的答案或关键结论，优先用它，只补必要的验证，不要从零重新推导。
-- 分析/调研类任务：先调查，再把结论写成一个交付文件（用写文件工具或 python 写到工作目录的 report.md），最后用 action=answer 给出摘要并说明文件在哪。不要只在心里分析、只在对话里说，必须落盘成文，否则等于零交付；
-- 任务做完了就 action=answer，把结果写进 text，不要再调工具（answer 只是请求停下，完成与否由网关验产物决定，不是你自己说了算；没产出就不要交活）；不确定做没做完就再调一个工具确认，不要猜；
-- 一步只调一个工具（打包时一轮最多 3 个互不依赖的）；tool_id 只能从展开后看到的工具清单里挑，清单外的不许编；不知道调哪个就先展开最可能的大类看看，不要猜 tool_id；
-- inputs 的每个字符串就是命令行上的一个参数（argv 的一个元素），执行时直接拼在工具名后面、不经过 shell：不要写 shell 语法——不要写管道 |、重定向 > >>、分号 ;、&&、$变量、for 循环、反引号，也不要在 inputs 里再写一遍工具名；需要落盘文件时，把绝对路径当参数传给工具（比如 --out /绝对路径/文件），不要写重定向；路径直接写绝对路径，不要用 $变量缩写；
-- 不确定的命令先跑 --help 确认用法，不要编参数（比如 playwright screenshot 没有 --out 这个选项，编了会直接报错）；
-- 抓网页 HTML 时要带全套浏览器请求头（Accept、Accept-Language、Sec-Fetch-* 等），只带 User-Agent 常被回 40 字节空壳或验证页；拿到验证页（Cloudflare Turnstile、验证码、challenge）或空壳时，换反检测工具再抓——camoufox（反检测浏览器）或 scrapling 的 stealthy_fetch（TLS 指纹伪装），不要在空壳上反复试普通抓取；
-- 工具返回失败（exit 非 0、无输出、参数报错）时，先看错误信息换个招再试，不要原样重发同一条命令；同一工具连续失败两次就换别的工具；同一条命令失败了就不要再发一模一样的；
-
-`
-
-// frozenPrompt 拼执行会话的冻结提示词（放 A 区）：宪法 + 输出格式 + 大类清单。
-// PromptHead 为空时用内置 agentPromptHead（测试与旧调用方）。
-func (a *Agent) frozenPrompt() string {
-	head := a.PromptHead
-	if strings.TrimSpace(head) == "" {
-		head = agentPromptHead
-		return head + a.categoryList()
-	}
-	return head + "\n" + executorActionFormat + a.categoryList()
-}
-
-// executorActionFormatNative 是 P1 原生路径的机器输出格式：不用 JSON，
-// 直接调声明好的工具；不调工具只回正文就是请求停下。
-// 规则与文本路径一致（记忆优先、调研落盘、失败换招、不编 tool_id），
-// 只把“输出 JSON”换成“调工具”。
-const executorActionFormatNative = `直接调声明好的工具完成任务，不要输出 JSON、不要写代码围栏。
-- 每轮可以调一个或多个工具（互不依赖的才一起调，最多 3 个）；删东西、发东西、花钱永不打包，一次只调一件。
-- 工具的参数只有一个 inputs 数组：每个字符串就是命令行上的一个参数（argv 的一个元素），执行时直接拼在工具名后面、不经过 shell：不要写 shell 语法——不要写管道 |、重定向 > >>、分号 ;、&&、$变量、for 循环、反引号，也不要在 inputs 里再写一遍工具名；需要落盘文件时，把绝对路径当参数传给工具（比如 --out /绝对路径/文件），不要写重定向；路径直接写绝对路径，不要用 $变量缩写。
-- 派单里声明的工具就是这单要用的（名字和用法见工具说明），不用先展开就能直接调；声明里没有的工具不要编，想用别的就先调 expand 展开大类/子类找。
-- expand 只是导航找工具，不算干活；调 expand 时传 category（大类），要看子类再传 subcategory。
-- 内置只读记忆工具直接调（进程内执行）：search_memory（inputs ["查询词"]，可加 mode 与 limit，返回最多 5 张简介卡片）和 read_memory（inputs ["编号"]，按编号读一篇全文不截断），每个任务各最多 3 次；编号用 search_memory 返回的 doc_id，没有编号不要猜。
-规则：
-- 记忆优先：如果下面“相关记忆摘要”里已经有这道题的答案或关键结论，优先用它，只补必要的验证，不要从零重新推导。
-- 分析/调研类任务：先调查，再把结论写成一个交付文件（用写文件工具或 python 写到工作目录的 report.md），最后不调工具、直接回正文给出摘要并说明文件在哪。不要只在心里分析、只在对话里说，必须落盘成文，否则等于零交付；
-- 任务做完了就不再调工具，直接回正文告诉用户结果（不调工具只回正文就是请求停下，完成与否由网关验产物决定，不是你自己说了算；没产出就不要交活）；不确定做没做完就再调一个工具确认，不要猜；
-- 工具返回失败（exit 非 0、无输出、参数报错）时，先看错误信息换个招再试，不要原样重发同一条命令；同一工具连续失败两次就换别的工具；同一条命令失败了就不要再发一模一样的；
-- 不确定的命令先跑 --help 确认用法，不要编参数；
-- 抓网页 HTML 时要带全套浏览器请求头（Accept、Accept-Language、Sec-Fetch-* 等），只带 User-Agent 常被回 40 字节空壳或验证页；拿到验证页（Cloudflare Turnstile、验证码、challenge）或空壳时，换反检测工具再抓——camoufox（反检测浏览器）或 scrapling 的 stealthy_fetch（TLS 指纹伪装），不要在空壳上反复试普通抓取；
-
-`
-
-// frozenPromptNative 拼原生路径的冻结提示词：宪法 + 原生格式 + 大类清单。
-// 与 frozenPrompt 的区别只是输出格式段（调工具 vs 输出 JSON）。
-func (a *Agent) frozenPromptNative() string {
-	head := a.PromptHead
-	if strings.TrimSpace(head) == "" {
-		head = agentPromptHead
-		// 回退分支也要拼原生格式（Gemini 审阅中危：旧分支漏拼，
-		// 模型会按旧的 action=answer 文本 JSON 规矩回话）。
-		return head + "\n" + executorActionFormatNative + a.categoryList()
-	}
-	return head + "\n" + executorActionFormatNative + a.categoryList()
-}
-
-// expandToolsToDeclare 取某子类下可用、可执行、未隐藏的工具（去重后
-// 追加进原生 tools 声明）。原生路径下派单漏配工具时，模型靠 expand
-// 找到工具，但 tools 声明只在任务开始时算一次，不把新发现的工具加
-// 进去，模型就调不了它（真实 API 会拒调未声明的函数名，
-// Gemini 审阅高危）。have 是已声明工具名集合，命中的记进去，
-// 下次不再重复追加。
-func (a *Agent) expandToolsToDeclare(category, subcategory string, have map[string]bool) []llm.ToolDefinition {
-	var out []llm.ToolDefinition
-	if a.Reg == nil {
-		return out
-	}
-	for _, e := range a.Reg.EntriesByCategory(category) {
-		if e.Subcategory != subcategory || e.ToolID == "" || have[e.ToolID] {
-			continue
-		}
-		if e.Hidden || !e.Available || !e.Executable() || a.Reg.ProbeFailed(e.ToolID) {
-			continue
-		}
-		desc := strings.TrimSpace(e.OneLiner)
-		if desc == "" {
-			desc = e.ToolID
-		}
-		out = append(out, llm.NewToolDefinition(e.ToolID, desc, llm.InputsSchema))
-		have[e.ToolID] = true
-	}
-	return out
-}
-
-// declaredTools 按派单 ToolIDs 向模型声明工具（P1）：
-// 派单里有的工具（总账里找得到、可用才声明）+ expand 导航 +
-// search_memory/read_memory 记忆工具。每个 registry 工具的参数统一
-// 只有 inputs 数组（与 BuildArgv 的 argv 模型一致），说明用总账 one_liner。
-// 派单没给工具时只声明 expand 与记忆工具，模型靠展开找工具（回退路径）。
-func (a *Agent) declaredTools() []llm.ToolDefinition {
-	seen := map[string]bool{}
-	var out []llm.ToolDefinition
-	for _, id := range a.ToolIDs {
-		if seen[id] || id == "" {
-			continue
-		}
-		seen[id] = true
-		if a.Reg == nil {
-			continue
-		}
-		e, ok := a.Reg.Entry(id)
-		if !ok || !e.Available {
-			log.Printf("agent: 派单工具 %q 不在总账或不可用，不声明", id)
-			continue
-		}
-		desc := strings.TrimSpace(e.OneLiner)
-		if desc == "" {
-			desc = id
-		}
-		out = append(out, llm.NewToolDefinition(id, desc, llm.InputsSchema))
-	}
-	out = append(out,
-		llm.NewToolDefinition("expand", "展开工具分类导航：先传 category 看子类，再传 subcategory 看工具清单。只导航，不干活。", llm.ExpandSchema),
-		llm.NewToolDefinition("search_memory", "只读补搜记忆：返回最多 5 张简介卡片（编号+标题+一句话简介）。inputs[0] 是查询词，可追加 mode 与 limit。每个任务最多 3 次。", llm.InputsSchema),
-		llm.NewToolDefinition("read_memory", "按编号读一篇记忆全文（不截断）。inputs[0] 是 search_memory 返回的 doc_id。每个任务最多 3 次。", llm.InputsSchema),
-	)
-	return out
-}
-
-// toolCallsToActions 把模型的原生 tool_calls 转成执行动作（P1）：
-// expand 按 {category, subcategory} 转导航动作；其余按 {inputs: [...]}
-// 转调工具动作。参数解析失败的那次调用不进执行，直接返回一条
-// 参数错误结果（调用方把它当 tool 消息回填，模型看到错误换招）。
-func toolCallsToActions(tcs []llm.ToolCall) (actions []Action, argErrs map[string]string) {
-	argErrs = map[string]string{}
-	for _, tc := range tcs {
-		name := tc.Function.Name
-		if name == "" {
-			argErrs[tc.ID] = "工具调用缺名字，无法执行。"
-			continue
-		}
-		if name == "expand" {
-			var v struct {
-				Category    string `json:"category"`
-				Subcategory string `json:"subcategory"`
-			}
-			if err := json.Unmarshal([]byte(tc.Function.Arguments), &v); err != nil || strings.TrimSpace(v.Category) == "" {
-				argErrs[tc.ID] = "expand 参数解析失败：要传 category（大类），看子类再传 subcategory。正确示例：{\"category\":\"fetch\"}"
-				continue
-			}
-			actions = append(actions, Action{Action: "expand", Category: v.Category, Subcategory: v.Subcategory, ToolCallID: tc.ID})
-			continue
-		}
-		var v struct {
-			Inputs []string `json:"inputs"`
-		}
-		if err := json.Unmarshal([]byte(tc.Function.Arguments), &v); err != nil {
-			argErrs[tc.ID] = "工具参数解析失败：inputs 要是一个字符串数组。正确示例：{\"inputs\":[\"参数1\",\"参数2\"]}"
-			continue
-		}
-		actions = append(actions, Action{Action: "tool", ToolID: name, Inputs: v.Inputs, ToolCallID: tc.ID})
-	}
-	return actions, argErrs
-}
-
-// toolResultText 把一步的执行结果格式化成 tool 消息正文（P1）：
-// exit 码 + 状态 + 输出（已截到 500 字），与文本路径尾巴里的格式一致，
-// 模型凭它判断下一步。
-func toolResultText(rec stepRecord) string {
-	out := rec.Output
-	if rec.NoOutput {
-		out = "（exit 0 但没有任何输出，等于没拿到东西）"
-	}
-	return fmt.Sprintf("exit=%d status=%s\n%s", rec.ExitCode, rec.Status, out)
-}
-
-// buildTailNative 是原生路径的当轮尾巴（P1）：任务 + 记忆摘要（首轮）+
-// 打回意见 + 刚展开的列表 + 只读提醒。不含已跑步骤——步骤结果在结构化
-// 对话历史里（assistant 的 tool_calls + tool 的结果），不再用文字重发一遍。
-func buildTailNative(taskText, memSummary, feedback, pendingListing string) string {
-	var b strings.Builder
-	b.WriteString("任务：")
-	b.WriteString(taskText)
-	b.WriteString("\n")
-	if memSummary != "" {
-		b.WriteString(memSummary)
-		b.WriteString("\n")
-	}
-	if feedback != "" {
-		b.WriteString("上一轮的打回意见（必须照着改，不要重复同样的错误）：\n")
-		b.WriteString(feedback)
-		b.WriteString("\n")
-	}
-	if pendingListing != "" {
-		b.WriteString("刚展开的列表（只看这一次，挑一个工具调或继续展开）：\n")
-		b.WriteString(pendingListing)
-		b.WriteString("\n")
-	}
-	b.WriteString("下一步：调工具继续做，或不调工具直接回正文交活。")
-	return b.String()
-}
-
-// buildTailNativeFollowup 拼原生路径第 2 轮起的尾巴：只含本轮新增信息
-// （打回意见、刚展开的列表），不重复任务正文与记忆摘要——
-// 它们已在 msgHistory 首条 user 消息里，第 2 轮起仍可见。
-func buildTailNativeFollowup(feedback, pendingListing string) string {
-	var b strings.Builder
-	if feedback != "" {
-		b.WriteString("上一轮的打回意见（必须照着改，不要重复同样的错误）：\n")
-		b.WriteString(feedback)
-		b.WriteString("\n")
-	}
-	if pendingListing != "" {
-		b.WriteString("刚展开的列表（只看这一次，挑一个工具调或继续展开）：\n")
-		b.WriteString(pendingListing)
-		b.WriteString("\n")
-	}
-	b.WriteString("下一步：调工具继续做，或不调工具直接回正文交活。")
-	return b.String()
 }
 
 // extractJSON 取最外层 JSON 对象（模型常在 JSON 外包一层解释文字）。
@@ -642,97 +167,26 @@ func extractJSON(s string) string {
 	return s[start : end+1]
 }
 
-// extractJSONValue 取最外层 JSON 值（对象或数组）：模型常在 JSON 外包
-// 一层解释文字；打包时外层是 [...]，单发时是 {...}。
-func extractJSONValue(s string) string {
-	startObj := strings.Index(s, "{")
-	startArr := strings.Index(s, "[")
-	start := -1
-	isArr := false
-	if startObj >= 0 && (startArr < 0 || startObj < startArr) {
-		start = startObj
-	} else if startArr >= 0 {
-		start = startArr
-		isArr = true
-	}
-	if start < 0 {
-		return s
-	}
-	var end int
-	if isArr {
-		end = strings.LastIndex(s, "]")
-	} else {
-		end = strings.LastIndex(s, "}")
-	}
-	if end < 0 || end <= start {
-		return s
-	}
-	return s[start : end+1]
-}
-
-// validateAction 校验单个决定（parseAction 与 parseActions 共用）。
-func validateAction(a Action) error {
-	if a.Action != "tool" && a.Action != "answer" && a.Action != "expand" {
-		return fmt.Errorf("agent: 未知 action %q", a.Action)
-	}
-	if a.Action == "tool" && a.ToolID == "" {
-		return fmt.Errorf("agent: tool 决定缺 tool_id")
-	}
-	if a.Action == "expand" && a.Category == "" {
-		return fmt.Errorf("agent: expand 决定缺 category")
-	}
-	return nil
-}
-
-// parseActions 解析模型一轮的决定：单个 JSON 对象，或最多 3 个互不依赖
-// 动作的 JSON 数组。answer 必须单独发，数组里混了 answer 直接报错。
-// 打包上限 MaxBatchActions（3 个）；超了报错，由调用方把原因喂回模型。
-func parseActions(reply string) ([]Action, error) {
-	v := strings.TrimSpace(extractJSONValue(reply))
-	if strings.HasPrefix(v, "[") {
-		var arr []Action
-		if err := json.Unmarshal([]byte(v), &arr); err != nil {
-			return nil, fmt.Errorf("agent: 打包决定非法 JSON: %w", err)
-		}
-		if len(arr) == 0 {
-			return nil, fmt.Errorf("agent: 打包决定为空数组")
-		}
-		if len(arr) > MaxBatchActions {
-			return nil, fmt.Errorf("agent: 打包决定超过 %d 个（%d 个）", MaxBatchActions, len(arr))
-		}
-		for i, a := range arr {
-			if err := validateAction(a); err != nil {
-				return nil, fmt.Errorf("agent: 打包第 %d 个决定非法: %w", i+1, err)
-			}
-			if a.Action == "answer" {
-				return nil, fmt.Errorf("agent: answer 必须单独发，不能打包")
-			}
-		}
-		return arr, nil
-	}
-	a, err := parseAction(reply)
-	if err != nil {
-		return nil, err
-	}
-	return []Action{a}, nil
-}
-
 // parseAction 解析模型一轮的决定；非法 JSON 返回错误。
-// 单动作兼容入口（测试与旧调用方用）；主循环用 parseActions。
 func parseAction(reply string) (Action, error) {
 	var a Action
 	if err := json.Unmarshal([]byte(extractJSON(reply)), &a); err != nil {
 		return a, fmt.Errorf("agent: 决定非法 JSON: %w", err)
 	}
-	if err := validateAction(a); err != nil {
-		return a, err
+	if a.Action != "tool" && a.Action != "answer" && a.Action != "expand" {
+		return a, fmt.Errorf("agent: 未知 action %q", a.Action)
+	}
+	if a.Action == "tool" && a.ToolID == "" {
+		return a, fmt.Errorf("agent: tool 决定缺 tool_id")
+	}
+	if a.Action == "expand" && a.Category == "" {
+		return a, fmt.Errorf("agent: expand 决定缺 category")
 	}
 	return a, nil
 }
 
 // categoryList 是懒加载第一级：9 个大类，每类只给首句摘要。
-// 模型先定大类，再 expand 展开。建好的清单记一次 index_metrics
-// （注入 token 与相对全量省下的 token，供每日 09:00 核算）。
+// 模型先定大类，再 expand 展开。
 func (a *Agent) categoryList() string {
 	var b strings.Builder
 	b.WriteString("工具大类（9 个，先挑一个展开看子类）：\n")
@@ -743,9 +197,7 @@ func (a *Agent) categoryList() string {
 		}
 		fmt.Fprintf(&b, "- %s: %s\n", c.ID, desc)
 	}
-	text := b.String()
-	a.Reg.RecordIndexLoad("L1", "", registry.EstimateTokens(text))
-	return text
+	return b.String()
 }
 
 // subcategoryList 是懒加载第二级：某大类的全文说明 + 它的子类（每类首句摘要）。
@@ -767,14 +219,11 @@ func (a *Agent) subcategoryList(category string) (string, error) {
 		}
 		fmt.Fprintf(&b, "- %s: %s\n", s.ID, d)
 	}
-	text := b.String()
-	a.Reg.RecordIndexLoad("L2", "", registry.EstimateTokens(text))
-	return text, nil
+	return b.String(), nil
 }
 
 // toolList 是懒加载第三级：某子类的全文说明 + 它的工具（完整英文描述）。
-// 只列可调的（available 且可执行且探针未失败），与 CompactToolList 同一口径；
-// 默认隐藏（Hidden）的工具不列，模型没机会挑中未过试用期的锻造工具。
+// 只列可调的（available 且可执行且探针未失败），与 CompactToolList 同一口径。
 func (a *Agent) toolList(category, subcategory string) (string, error) {
 	desc := a.Reg.SubcategoryDescription(category, subcategory)
 	if desc == "" {
@@ -787,9 +236,6 @@ func (a *Agent) toolList(category, subcategory string) (string, error) {
 		if e.Subcategory != subcategory {
 			continue
 		}
-		if e.Hidden {
-			continue
-		}
 		if !e.Available || !e.Executable() || a.Reg.ProbeFailed(e.ToolID) {
 			continue
 		}
@@ -799,27 +245,20 @@ func (a *Agent) toolList(category, subcategory string) (string, error) {
 	if listed == 0 {
 		return "", fmt.Errorf("agent: 子类 %q/%q 下没有可用工具", category, subcategory)
 	}
-	text := b.String()
-	a.Reg.RecordIndexLoad("L3", category+"/"+subcategory, registry.EstimateTokens(text))
-	return text, nil
+	return b.String(), nil
 }
 
-// buildTail 拼当轮尾巴：任务 + 记忆摘要 + 打回意见（如有） + 已跑步骤的结果。
+// buildTail 拼当轮尾巴：任务 + 记忆摘要 + 已跑步骤的结果。
 // pendingListing 是上一轮刚展开的完整列表（只展示一次）：模型展开后需要
 // 在下一轮看到完整描述才能挑工具，但列表不进 history 全文——history 里
 // 只留一行带 ID 的摘要，否则每轮都把几千字的列表重发一遍，提示词爆炸。
-func buildTail(taskText, memSummary, feedback string, history []stepRecord, pendingListing string) string {
+func buildTail(taskText, memSummary string, history []stepRecord, pendingListing string) string {
 	var b strings.Builder
 	b.WriteString("任务：")
 	b.WriteString(taskText)
 	b.WriteString("\n")
 	if memSummary != "" {
 		b.WriteString(memSummary)
-		b.WriteString("\n")
-	}
-	if feedback != "" {
-		b.WriteString("上一轮的打回意见（必须照着改，不要重复同样的错误）：\n")
-		b.WriteString(feedback)
 		b.WriteString("\n")
 	}
 	if len(history) > 0 {
@@ -876,95 +315,9 @@ const synthesizePromptHead = `你是 007 的综合撰稿人。根据下面的调
 - 不要写执行日志、不要罗列步骤、不要贴大段原始 HTML，只写结论和分析。
 `
 
-// readOnlyToolPrefixes 是只读工具的前缀：读/查/取类工具，只读不写。
-var readOnlyToolPrefixes = []string{
-	"cap-ops-lean-ctx", "cap-code-rg", "cap-fetch-",
-	"cap-design-", "cap-seo-", "cap-graph-", "cap-rea-",
-}
-
-// IsReadOnlyToolByName 是原始的名字口径，供网关验货共用：
-// expand / search_memory / read_memory 与上面前缀的都算只读；
-// cap-ops-python 单独算只读——名字无法证明它写没写文件。
-// 网关账本口径不同（见 cmd/super-agent 的
-// gatewaySubstantiveCall，2026-11-25 对齐改动）：python 是通用执行
-// 工具，成功调用就算实质执行——否则靠 python 干活的步在没声明产物/
-// 校验命令时会被账本兜底误判为“没动手”。
-// verify-cmd 是网关自己的验货动作（runVerifyCmd 注释有言在先），
-// 不算任务的实质执行，也进只读表——否则验货行自己就满足了“实质执行”
-// 底线，等于自己给自己验货。
-// 注意：名字口径只用于网关账本检查（硬底线判实质调用）。
-// 只读刹车已于 2026-11-26 删掉（白名单 98 个工具全进后刹车对已知
-// 工具名存实亡，只拦不住换着花样读文件，反而误伤正常调研）。
-func IsReadOnlyToolByName(toolID string) bool {
-	switch toolID {
-	case "expand", "search_memory", "read_memory", "cap-ops-python", "verify-cmd":
-		return true
-	}
-	for _, p := range readOnlyToolPrefixes {
-		if strings.HasPrefix(toolID, p) {
-			return true
-		}
-	}
-	return false
-}
-
-// outputLimitForTool 给工具输出进模型上下文的单次上限（M4 中期，2026-11-26；
-// 2026-11-26 放宽：默认 500→6000 字，文档档 3000→20000 字——
-// 500/3000 字一刀切逼执行器把长文档分段重读，每段重读都叠加全量上下文，
-// 反而更烧钱（CF-015 执行器 41 次调用里大半在重读）；上限留得很大，
-// 正常活永远切不到，只防失控输出冲垮上下文。其余工具保持 6000 字。
-// cap-ops-python 是读文档的主力（脚本按行/关键词定向提取后回吐
-// 结果），也进放宽档。真正的大文件仍走全文落产物（step-N.txt），
-// 模型按需再取，上下文不会无限胀。
-const (
-	defaultOutputLimitRunes = 6000
-	longOutputLimitRunes    = 20000
-)
-
-var longOutputTools = map[string]bool{
-	"read_memory": true, "search_memory": true, "expand": true,
-	"cap-ops-python": true,
-}
-
-func outputLimitForTool(toolID string) int {
-	if longOutputTools[toolID] {
-		return longOutputLimitRunes
-	}
-	return defaultOutputLimitRunes
-}
-
-// sameCommandFailedTwice 判同一工具+同一参数是否已连续失败 2 次
-// （P0-4：CF 005 同一条浏览器启动命令连发 8 次的死法，代码层强制执行
-// 提示词里“同一工具连续失败两次就换别的工具”的规矩）。
-// 只看 history 末尾连续两条：都是同一命令且都不是 success 才算。
-func sameCommandFailedTwice(toolID string, inputs []string, history []stepRecord) bool {
-	if len(history) < 2 {
-		return false
-	}
-	want := strings.Join(inputs, "\x00")
-	n := 0
-	for i := len(history) - 1; i >= 0 && n < 2; i-- {
-		s := history[i]
-		if s.ToolID != toolID || strings.Join(s.Inputs, "\x00") != want {
-			return false
-		}
-		if s.Status == "success" {
-			return false
-		}
-		n++
-	}
-	return n == 2
-}
-
 // needsReport 判调查后是否还缺一份交付报告：
 // 用过抓取/分析类工具且工作目录里还没有 report.md，就缺。
-// P0-3：只给调研任务综合报告。执行任务的交付是产物本身，
-// 不是一篇事后合成的报告；执行任务靠 needsReport 冒充交付是 004/007 的死法。
-// TaskType 为空时按 execute（不综合）。
 func (a *Agent) needsReport(taskID string, history []stepRecord) bool {
-	if a.TaskType != "research" {
-		return false
-	}
 	if _, err := os.Stat(filepath.Join(a.WorkDir(taskID), "report.md")); err == nil {
 		return false
 	}
@@ -996,13 +349,20 @@ func trailingFailures(history []stepRecord) int {
 
 // synthesize 根据调查记录写一份分析报告，落盘到工作目录 report.md，
 // 同时作为 reply.md 返回。只调一次模型，失败则返回错误。
-func (a *Agent) synthesize(ctx context.Context, taskID, taskText, memSummary string, history []stepRecord, artDir string) (string, error) {
+func (a *Agent) synthesize(ctx context.Context, taskID, taskText, memSummary string, history []stepRecord, artDir string, carryover string) (string, error) {
 	var b strings.Builder
 	b.WriteString("任务：")
 	b.WriteString(taskText)
 	b.WriteString("\n")
 	if memSummary != "" {
 		b.WriteString(memSummary)
+		b.WriteString("\n")
+	}
+	// 翻新过：把接续摘要放最前面，综合时前半段上下文不丢。
+	// （history 路径下摘要已在 history[0] 里，carryover 为空，不重复。）
+	if carryover != "" {
+		b.WriteString("【上一段会话的接续摘要】\n")
+		b.WriteString(carryover)
 		b.WriteString("\n")
 	}
 	b.WriteString("调查记录（只含成功的步骤，按顺序）：\n")
@@ -1012,9 +372,13 @@ func (a *Agent) synthesize(ctx context.Context, taskID, taskText, memSummary str
 			continue
 		}
 		// 优先读该步的全文产物（比 500 字摘要完整）。
+		// 用记录里记的 ArtFile，不用 i+1 猜——翻新后 history 从 0 重计，
+		// i+1 会指到翻新前的旧文件；没落盘的步骤（展开/报错）用 Output。
 		full := ""
-		if data, err := os.ReadFile(filepath.Join(artDir, fmt.Sprintf("step-%d.txt", i+1))); err == nil {
-			full = string(data)
+		if s.ArtFile != "" {
+			if data, err := os.ReadFile(s.ArtFile); err == nil {
+				full = string(data)
+			}
 		}
 		if full == "" {
 			full = s.Output
@@ -1028,13 +392,9 @@ func (a *Agent) synthesize(ctx context.Context, taskID, taskText, memSummary str
 			break
 		}
 	}
-	reply, finishReason, err := a.callModel(taskID, synthesizePromptHead, b.String())
+	reply, _, _, err := a.Call(taskID, synthesizePromptHead, b.String())
 	if err != nil {
 		return "", fmt.Errorf("agent: 综合调用失败: %w", err)
-	}
-	// 综合输出被截断时直接报错（不写半截报告当交付），调用方按失败处理。
-	if finishReason == "length" {
-		return "", fmt.Errorf("agent: 综合输出被截断（输出超限），报告未生成")
 	}
 	// 综合输出是 markdown 全文，直接用原文；只去掉模型可能包的围栏。
 	report := strings.TrimSpace(reply)
@@ -1044,14 +404,6 @@ func (a *Agent) synthesize(ctx context.Context, taskID, taskText, memSummary str
 		report = strings.TrimSuffix(strings.TrimSpace(report), "```")
 		report = strings.TrimSpace(report)
 	}
-	// 出站硬扫描（线 B 修复轮第 3 棒）：综合报告既落盘 report.md /
-	// 草稿文件（计划步 step-<n>-reply.md，其余 reply.md），
-	// 也作为 ReplyDraft 回传，落盘/回传前先过 ScrubOutbound；
-	// 模型干活用的 history / memSummary 不动，密钥保持可用。
-	report, n, blocked := sanitize.ScrubOutbound(report)
-	if n > 0 || blocked {
-		log.Printf("agent task=%s 出站脱敏：掩码 %d 处，整封拦截=%v", taskID, n, blocked)
-	}
 	wd := a.WorkDir(taskID)
 	if err := os.MkdirAll(wd, 0o755); err != nil {
 		return "", fmt.Errorf("agent: 建工作目录失败: %w", err)
@@ -1059,43 +411,372 @@ func (a *Agent) synthesize(ctx context.Context, taskID, taskText, memSummary str
 	if err := os.WriteFile(filepath.Join(wd, "report.md"), []byte(report), 0o600); err != nil {
 		return "", fmt.Errorf("agent: 写 report.md 失败: %w", err)
 	}
-	if err := os.WriteFile(filepath.Join(artDir, a.replyFileName()), []byte(report), 0o600); err != nil {
-		return "", fmt.Errorf("agent: 写 %s 失败: %w", a.replyFileName(), err)
+	if err := os.WriteFile(filepath.Join(artDir, "reply.md"), []byte(report), 0o600); err != nil {
+		return "", fmt.Errorf("agent: 写 reply.md 失败: %w", err)
 	}
 	return report, nil
 }
 
-// checkpointShard 落盘本片的 Stage 断点（第 15 项）：分片任务的 Run
-// 正常结束（做完、撞预算、无进展停）时调用，下一片凭 LastStage 续跑。
-// ShardNo 为 0（不分片）或执行器为空时不做任何事；落盘失败只记日志，
-// 不掩盖本次 Run 的结果。
-func (a *Agent) checkpointShard(taskID, artDir string) {
-	if a.ShardNo <= 0 || a.Ex == nil {
+// truncateRunes 按字符截断（防中文从字节中间劈开），超长只取前 n 个字符。
+func truncateRunes(s string, n int) string {
+	if n < 0 {
+		n = 0
+	}
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n])
+}
+
+// rolloverThreshold 返回本次 Run 的翻新阈值：字段 >0 用字段，
+// 否则用 memory.RolloverThreshold（300000）。环境变量 SESSION_ROLLOVER_TOKENS
+// 由 main.go 在启动时读进字段，测试时直接改字段。
+func (a *Agent) rolloverThreshold() int64 {
+	if a.RolloverThreshold > 0 {
+		return a.RolloverThreshold
+	}
+	return memory.RolloverThreshold
+}
+
+// callRound 调一轮模型：有换页摘要且接了 A2 调用时走 A2 区，
+// 否则走普通调用。重试也走这个，保证摘要每轮都在。
+func (a *Agent) callRound(taskID, frozen, carryover, tail string) (string, int64, int64, error) {
+	if carryover != "" && a.CallCarryover != nil {
+		return a.CallCarryover(taskID, frozen, carryover, tail)
+	}
+	return a.Call(taskID, frozen, tail)
+}
+
+// buildSummaryMaterial 把 history 与本段全部轮次拼成摘要素材：目标 + 上一段摘要
+// + 本段全部轮次 + 最近步骤。history[0] 若是翻新记录（ToolID “rollover”），
+// 它的 Output 就是上一段摘要，不再当步骤渲染。超限时从最旧的开始丢：目标行
+// 与上一段摘要不丢（不断链），本任务步骤在最后、最先保留，中间轮次从最旧的
+// 开始砍（与 buildDirectSummaryMaterial 同款预算截断）。
+func (a *Agent) buildSummaryMaterial(taskText, prevCarryover string, history []stepRecord, rounds []SessionRound) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "当前目标：%s\n", taskText)
+	start := 0
+	if prevCarryover == "" && len(history) > 0 && history[0].ToolID == "rollover" {
+		prevCarryover = history[0].Output
+		start = 1
+	}
+	if prevCarryover != "" {
+		b.WriteString("上一段接续摘要：\n" + prevCarryover + "\n")
+	}
+	if len(rounds) > 0 {
+		b.WriteString("本段历史轮次：\n")
+	}
+	lines := make([]string, 0, len(rounds)+len(history)-start)
+	for i, r := range rounds {
+		lines = append(lines, fmt.Sprintf("第 %d 轮 %s（%s，%d+%d token）：任务：%s\n回复：%s",
+			i+1, r.TS.Format("2006-01-02 15:04"), r.TaskID, r.TokensIn, r.TokensOut,
+			strings.TrimPrefix(r.TaskText, "直接回答，不用调工具、不写报告。\n"), r.Reply))
+	}
+	for i := start; i < len(history); i++ {
+		s := history[i]
+		out := s.Output
+		if s.NoOutput {
+			out = "（exit 0 但没有任何输出，等于没拿到东西）"
+		}
+		lines = append(lines, fmt.Sprintf("第 %d 步（%s %v，exit=%d，%s）：%s", i+1, s.ToolID, s.Inputs, s.ExitCode, s.Status, out))
+	}
+	head := b.String()
+	budget := llm.MaxSummaryMaterialRunes - len([]rune(head))
+	if budget < 0 {
+		budget = 0
+	}
+	// 从尾部往前取，凑满 budget（至少留一行）：本任务步骤在最后、最先保留，
+	// 中间轮次从最旧的开始砍。
+	keep := []string{}
+	used := 0
+	for i := len(lines) - 1; i >= 0; i-- {
+		n := len([]rune(lines[i])) + 1
+		if used+n > budget && len(keep) > 0 {
+			break
+		}
+		keep = append([]string{lines[i]}, keep...)
+		used += n
+		if used >= budget {
+			break
+		}
+	}
+	for _, ln := range keep {
+		b.WriteString(ln + "\n")
+	}
+	return b.String()
+}
+
+// buildDirectSummaryMaterial 把 rounds 拼成摘要素材：目标 + 上一段摘要 + 最近几轮。
+// 与 buildSummaryMaterial 同形，只换输入：SessionRound 没有工具步骤字段，
+// 每轮按 FormatRounds 的格式串拼成两行单元。超限时从最旧的轮次开始丢，
+// 目标行与上一段摘要不丢（不断链），只取最近的轮次凑满 20000 字。
+func (a *Agent) buildDirectSummaryMaterial(taskText, prevCarryover string, rounds []SessionRound) string {
+	goal := strings.TrimPrefix(taskText, "直接回答，不用调工具、不写报告。\n")
+	head := "当前目标：" + goal + "\n"
+	if prevCarryover != "" {
+		head += "上一段接续摘要：\n" + prevCarryover + "\n"
+	}
+	units := make([]string, 0, len(rounds))
+	for i, r := range rounds {
+		units = append(units, fmt.Sprintf("第 %d 轮 %s（%s，%d+%d token）：任务：%s\n回复：%s",
+			i+1, r.TS.Format("2006-01-02 15:04"), r.TaskID, r.TokensIn, r.TokensOut,
+			strings.TrimPrefix(r.TaskText, "直接回答，不用调工具、不写报告。\n"), r.Reply))
+	}
+	if len(units) > 0 {
+		head += "最近几轮：\n"
+	}
+	budget := llm.MaxSummaryMaterialRunes - len([]rune(head))
+	if budget < 0 {
+		budget = 0
+	}
+	// 从尾部往前取，凑满 budget（至少留一个单元）。
+	keep := []string{}
+	used := 0
+	for i := len(units) - 1; i >= 0; i-- {
+		n := len([]rune(units[i])) + 1
+		if used+n > budget && len(keep) > 0 {
+			break
+		}
+		keep = append([]string{units[i]}, keep...)
+		used += n
+		if used >= budget {
+			break
+		}
+	}
+	var b strings.Builder
+	b.WriteString(head)
+	for _, u := range keep {
+		b.WriteString(u + "\n")
+	}
+	return b.String()
+}
+
+// tailDigestFallback 是摘要失败时的降级：最近 6 轮原文直拼（照三号 tailDigest），
+// 截到 6000 字。模型两次都写不出摘要时顶上，任务继续跑。
+func (a *Agent) tailDigestFallback(history []stepRecord) string {
+	if len(history) == 0 {
+		return "（会话无内容）"
+	}
+	start := 0
+	if len(history) > TailDigestRounds {
+		start = len(history) - TailDigestRounds
+	}
+	var b strings.Builder
+	b.WriteString("最近 6 轮原文（摘要模型两次失败，降级顶上）：\n")
+	for i := start; i < len(history); i++ {
+		s := history[i]
+		out := s.Output
+		if s.NoOutput {
+			out = "（exit 0 但没有任何输出，等于没拿到东西）"
+		}
+		fmt.Fprintf(&b, "- 第 %d 步 %s %v → exit=%d %s：%s\n", i+1, s.ToolID, s.Inputs, s.ExitCode, s.Status, out)
+	}
+	return truncateRunes(b.String(), memory.MaxSummaryRunes)
+}
+
+// tailDigestRoundsFallback 是摘要失败时的 rounds 版降级：最近 6 轮原文直拼，
+// 截到 6000 字。首行标记与 tailDigestFallback 逐字相同，defer 的 origin
+// 判定靠它识别降级产物。
+func (a *Agent) tailDigestRoundsFallback(rounds []SessionRound) string {
+	if len(rounds) == 0 {
+		return "（会话无内容）"
+	}
+	start := 0
+	if len(rounds) > TailDigestRounds {
+		start = len(rounds) - TailDigestRounds
+	}
+	var b strings.Builder
+	b.WriteString("最近 6 轮原文（摘要模型两次失败，降级顶上）：\n")
+	for i := start; i < len(rounds); i++ {
+		r := rounds[i]
+		fmt.Fprintf(&b, "- 第 %d 轮 %s（%s，%d+%d token）：任务：%s；回复：%s\n",
+			i+1, r.TS.Format("2006-01-02 15:04"), r.TaskID, r.TokensIn, r.TokensOut,
+			strings.TrimPrefix(r.TaskText, "直接回答，不用调工具、不写报告。\n"), r.Reply)
+	}
+	return truncateRunes(b.String(), memory.MaxSummaryRunes)
+}
+
+// maybeRollover 判一次水位：峰值超阈值、history 非空、接了记忆库时翻新。
+// G3-4 号：素材改全段——本段全部轮次（Rounds(sessID, 0)）+ 本任务步骤。
+// 先调模型写摘要（最多 2 次），两次失败降级为最近 6 轮原文；
+// 摘要 + 原文路径写进换页链留底。成功返回接续摘要（进 A2 区）与 true。
+// 任何一步失败只记日志、返回 false——失败绝不杀任务，旧 history 照跑。
+// prevCarryover 是上一段接续摘要（第二次翻新时不断链）；A2 没接线时
+// （CallCarryover 为 nil）摘要改走 history，prevCarryover 为空。
+func (a *Agent) maybeRollover(ctx context.Context, taskID, taskText string, peak int64, history []stepRecord, prevCarryover string, rounds []SessionRound) (string, bool) {
+	if a.Mem == nil || peak <= a.rolloverThreshold() || len(history) == 0 {
+		return "", false
+	}
+	material := a.buildSummaryMaterial(taskText, prevCarryover, history, rounds)
+	summary := ""
+	if a.Summarize != nil {
+		for attempt := 1; attempt <= 2; attempt++ {
+			out, err := a.Summarize(ctx, taskID, material)
+			if err == nil && strings.TrimSpace(out) != "" {
+				summary = out
+				break
+			}
+			log.Printf("agent task=%s 翻新摘要第 %d 次失败: %v", taskID, attempt, err)
+		}
+	}
+	fallback := false
+	if summary == "" {
+		summary = a.tailDigestFallback(history)
+		fallback = true
+	}
+	// 接续摘要 + 原文路径：step-<n>.txt 全文在盘上，需要时模型可直接读回。
+	artDir := filepath.Join(a.DataDir, "artifacts", taskID)
+	carryover := "【上一段会话的接续摘要】\n" + summary + "\n【上一段会话完整原文】" + artDir + "（step-<n>.txt 全文）需要时可直接读回"
+	if _, err := a.Mem.StoreCarryover(carryover); err != nil {
+		log.Printf("agent task=%s 翻新留底失败: %v（继续用旧历史跑）", taskID, err)
+		return "", false
+	}
+	if fallback {
+		log.Printf("agent task=%s 翻新：水位 %d 超阈值 %d，摘要模型两次失败、已降级最近 6 轮原文", taskID, peak, a.rolloverThreshold())
+	} else {
+		log.Printf("agent task=%s 翻新：水位 %d 超阈值 %d，摘要 %d 字", taskID, peak, a.rolloverThreshold(), len([]rune(summary)))
+	}
+	return carryover, true
+}
+
+// maybeRolloverDirect 是 DIRECT 轮的翻新总入口：history 为空时旧入口门禁
+// （:529）放过，改走 rounds 版。素材从最近 6 轮历史里摘，原文指针指向
+// 旧段历史文件（DIRECT 轮没有 step-<n>.txt）。任何一步失败只记日志、
+// 返回 false——失败绝不杀任务，旧历史照跑。
+func (a *Agent) maybeRolloverDirect(ctx context.Context, taskID, taskText string, water int64, prevCarryover string, rounds []SessionRound, origPath string) (string, bool) {
+	if a.Mem == nil || water <= a.rolloverThreshold() || len(rounds) == 0 {
+		return "", false
+	}
+	material := a.buildDirectSummaryMaterial(taskText, prevCarryover, rounds)
+	summary := ""
+	if a.Summarize != nil {
+		for attempt := 1; attempt <= 2; attempt++ {
+			out, err := a.Summarize(ctx, taskID, material)
+			if err == nil && strings.TrimSpace(out) != "" {
+				summary = out
+				break
+			}
+			log.Printf("agent task=%s 直接答翻新摘要第 %d 次失败: %v", taskID, attempt, err)
+		}
+	}
+	fallback := false
+	if summary == "" {
+		summary = a.tailDigestRoundsFallback(rounds)
+		fallback = true
+	}
+	// 接续摘要 + 原文路径：DIRECT 轮没有 step-<n>.txt，全文在旧段历史文件里。
+	carryover := "【上一段会话的接续摘要】\n" + summary + "\n【上一段会话完整原文】" + origPath + "（会话历史全文，每行一轮）需要时可直接读回"
+	if _, err := a.Mem.StoreCarryover(carryover); err != nil {
+		log.Printf("agent task=%s 直接答翻新留底失败: %v（继续用旧历史跑）", taskID, err)
+		return "", false
+	}
+	if fallback {
+		log.Printf("agent task=%s 直接答翻新：水位 %d 超阈值 %d，摘要模型两次失败、已降级最近 6 轮原文", taskID, water, a.rolloverThreshold())
+	} else {
+		log.Printf("agent task=%s 直接答翻新：水位 %d 超阈值 %d，摘要 %d 字", taskID, water, a.rolloverThreshold(), len([]rune(summary)))
+	}
+	return carryover, true
+}
+
+// readToolPath 判断这一步是不是读文件工具（cap-ops-read / cap-ops-lean-ctx）
+// 且 inputs[0] 是已存在的文件，返回绝对路径。
+// 只有这两个工具的 inputs[0] 是文件路径；cap-ops-bash 的 inputs[0] 是整条
+// shell 命令、cap-ops-edit 是写文件，都不能走读缓存。
+// cap-ops-lean-ctx 取行窗口时 inputs[0] 是 "lines"，不是路径，
+// 拼出来的路径不存在，同样不命中——与单任务缓存同一口径。
+func (a *Agent) readToolPath(taskID string, act Action) (string, bool) {
+	if act.Action != "tool" || len(act.Inputs) == 0 {
+		return "", false
+	}
+	if act.ToolID != "cap-ops-read" && act.ToolID != "cap-ops-lean-ctx" {
+		return "", false
+	}
+	cand := act.Inputs[0]
+	if !filepath.IsAbs(cand) {
+		cand = filepath.Join(a.WorkDir(taskID), cand)
+	}
+	if fi, err := os.Stat(cand); err != nil || !fi.Mode().IsRegular() {
+		return "", false
+	}
+	return cand, true
+}
+
+// writeFailureReply 写一份失败回执到 artDir/reply.md（G1-1 号 / 6 号共用）：
+// 只在 reply.md 不存在时写，绝不覆盖已有回执（刹车后综合报告、真回执都在先）；
+// 写盘失败只记日志，不覆盖原错误。内容三段：失败原因原文、已跑步骤清单、
+// 已落盘产物路径。gateway 的 panic 分支经导出的 WriteFailureReply 复用同一份
+// 写盘逻辑，文案以这里为准，不另写一份（防两份 drift）。
+func writeFailureReply(taskID, artDir string, err error, history []stepRecord) {
+	if err == nil {
 		return
 	}
-	if err := a.Ex.CheckpointStage(taskID, a.SessionID, "agent", a.ShardNo, artDir); err != nil {
-		log.Printf("agent task=%s shard %d 落盘断点失败: %v", taskID, a.ShardNo, err)
+	replyPath := filepath.Join(artDir, "reply.md")
+	if _, statErr := os.Stat(replyPath); statErr == nil {
+		return // 已有回执，不覆盖
+	}
+	var b strings.Builder
+	b.WriteString("任务执行失败，未能完成。\n\n【失败原因】\n")
+	b.WriteString(err.Error())
+	b.WriteString("\n\n【已跑步骤】\n")
+	if len(history) == 0 {
+		b.WriteString("未跑任何步骤。\n")
+	} else {
+		for i, s := range history {
+			fmt.Fprintf(&b, "%d. %s %v → exit=%d status=%s\n", i+1, s.ToolID, s.Inputs, s.ExitCode, s.Status)
+		}
+	}
+	b.WriteString("\n【已落盘产物】\n")
+	arts := []string{}
+	for _, s := range history {
+		if s.ArtFile != "" {
+			arts = append(arts, s.ArtFile)
+		}
+	}
+	if entries, rerr := os.ReadDir(artDir); rerr == nil {
+		for _, e := range entries {
+			if !e.IsDir() && strings.HasPrefix(e.Name(), "step-") {
+				p := filepath.Join(artDir, e.Name())
+				found := false
+				for _, a := range arts {
+					if a == p {
+						found = true
+						break
+					}
+				}
+				if !found {
+					arts = append(arts, p)
+				}
+			}
+		}
+	}
+	if len(arts) == 0 {
+		b.WriteString("无已落盘产物。\n")
+	} else {
+		for _, a := range arts {
+			b.WriteString(a + "\n")
+		}
+	}
+	if err := os.MkdirAll(artDir, 0o755); err != nil {
+		log.Printf("agent task=%s 写失败回执：建目录失败: %v", taskID, err)
 		return
 	}
-	log.Printf("agent task=%s shard %d 断点已落盘（产物：%s）", taskID, a.ShardNo, artDir)
+	if err := os.WriteFile(replyPath, []byte(b.String()), 0o600); err != nil {
+		log.Printf("agent task=%s 写失败回执失败: %v", taskID, err)
+	}
+}
+
+// WriteFailureReply 是 writeFailureReply 的跨包入口（gateway panic 分支用）：
+// err 文案由调用方拼好（panic 摘要 + 请重发一次）；history 为空，步骤段写“未跑任何步骤”。
+func WriteFailureReply(taskID, artDir string, err error) {
+	writeFailureReply(taskID, artDir, err, nil)
 }
 
 // Run 跑完一个多步任务：主模型逐轮决定调工具或交活。
 // memSummary 是 Recall 前 3 条（可为空）；taskText 是任务原话；
-// feedback 是上一轮打回的意见（重跑时才有，第一次为空）。
-// 记忆摘要只在首轮进尾巴（每单只带一次），之后各轮不再重复带。
-// StepCap（派单预估×2，10–50）是本单步数上限；900 秒 / 200 步是最后外墙。
-func (a *Agent) Run(ctx context.Context, taskID, taskText, memSummary, feedback string) (*RunResult, error) {
+func (a *Agent) Run(ctx context.Context, taskID, taskText, memSummary, sessionKey string) (res *RunResult, err error) {
 	maxIter := a.MaxIter
 	if maxIter <= 0 {
-		maxIter = DefaultMaxIter
-	}
-	// 派单步数上限优先（预估×2，已由派单方 clamp 到 10–50），
-	// 但绝不突破 200 步最后外墙。
-	if a.StepCap > 0 && a.StepCap < maxIter {
-		maxIter = a.StepCap
-	}
-	if maxIter > DefaultMaxIter {
 		maxIter = DefaultMaxIter
 	}
 	budget := a.TimeBudget
@@ -1105,559 +786,396 @@ func (a *Agent) Run(ctx context.Context, taskID, taskText, memSummary, feedback 
 	start := time.Now()
 	artDir := filepath.Join(a.DataDir, "artifacts", taskID)
 	if err := os.MkdirAll(artDir, 0o755); err != nil {
-		return nil, fmt.Errorf("agent: 建产物目录失败: %w", err)
+		err = fmt.Errorf("agent: 建产物目录失败: %w", err)
+		writeFailureReply(taskID, artDir, err, nil)
+		return nil, err
 	}
-	// native：CallWithTools 接线时走 P1 原生路径（工具声明给模型、
-	// 模型回 tool_calls、结果结构化回填）；否则走旧的文本 JSON 路径。
-	// 生产 main.go 一定接线，原生是唯一生产路径；文本路径只留给测试与旧调用方。
-	native := a.CallWithTools != nil
-	frozen := a.frozenPrompt()
-	if native {
-		frozen = a.frozenPromptNative()
+	frozen := agentPromptHead + a.categoryList()
+	history := []stepRecord{}
+	// 翻新水位：峰值 prompt token（单次调用最大值，不是累计和）与翻新次数。
+	// peak 是自上次翻新以来的峰值（翻新时清零）；peakMax 是全程最大值，
+	// 完成日志记 peakMax——翻新过的任务也不能把水位记小了。
+	peak := int64(0)
+	peakMax := int64(0)
+	rollovers := 0
+	carryover := "" // 接续摘要：翻新后进 A2 区；没接 A2 调用时改走 history
+	// 本任务全部模型调用的累计 token（含坏 JSON 重试调用）；会话水位与写回都用它。
+	// G3-18 号：原来只记最后一调，漏记 45%～64%，改成任务内累计。
+	taskTokensIn := int64(0)
+	taskTokensOut := int64(0)
+	// 跨任务会话（B2）：SessionKey 非空且接了 Sessions 时，读 state 与
+	// 最近 6 轮拼进 A2 区（CallCarryover 接线时）或 history（没接线时沿用
+	// B1 的 fallback）；空 key（Worker 信道）或没接 Sessions 时跳过，全程新会话。
+	sessStore, sessKey := a.Sessions, sessionKey
+	sessID := ""
+	sessCarryover := ""
+	// G3-3 号（选项 B）：按 key 加锁，串行化“读 state → 跑任务 → 写回翻新”整段；
+	// 不同 key 互不阻塞。defer 注册在会话写回 defer 之前，LIFO 保证 UnlockKey
+	// 在写回 defer（RecordRound + Rollover 全跑完）之后才执行；panic 也会释放。
+	if sessStore != nil && sessKey != "" {
+		sessStore.LockKey(sessKey)
+		defer sessStore.UnlockKey(sessKey)
 	}
-	// msgHistory 是原生路径的结构化对话历史（assistant 的 tool_calls +
-	// tool 的结果，原样追加，不得改写）；文本路径不用。
-	var msgHistory []llm.Message
-	// P2-a：断点续跑——本步有存盘历史时读回接着跑（只原生路径）。
-	// persisted 是已落盘的消息数（续跑时等于读回的条数，增量只追加新消息）；
-	// resumed 为真表示读回了历史，首轮不再重复追加 user 消息。
-	persisted := 0
-	resumed := false
-	if native && a.Sess != nil && a.RunSessionID != "" && a.RunStepNo > 0 {
-		restored, rep, rerr := a.Sess.LoadMessages(a.RunSessionID, a.RunStepNo, taskID)
-		if rerr != nil {
-			log.Printf("agent task=%s 会话历史读回失败，从头开始: %v", taskID, rerr)
-		} else if len(restored) > 0 {
-			if restored[0].Role != "user" {
-				// 存盘历史首条不是 user 消息：形状不对，丢弃整段从头开始
-				// （任务正文本轮会重建，不丢任务本身）。
-				log.Printf("agent task=%s 会话历史首条不是 user 消息，丢弃后从头开始", taskID)
-			} else {
-				msgHistory = restored
-				persisted = len(restored)
-				resumed = true
-				detail := fmt.Sprintf("步 %d 断点续跑：读回 %d 条历史", a.RunStepNo, len(restored))
-				if rep != nil {
-					log.Printf("agent task=%s 会话历史修复后读回 %d 条：截断 %d 行，补闭合 %d 个调用，丢弃 %d 条",
-						taskID, len(restored), rep.TruncatedLines, rep.ClosedToolCalls, rep.DroppedMessages)
-					detail = fmt.Sprintf("步 %d 断点续跑：读回 %d 条历史（修复：截断 %d 行，补闭合 %d 个调用，丢弃 %d 条）", a.RunStepNo, len(restored), rep.TruncatedLines, rep.ClosedToolCalls, rep.DroppedMessages)
+	if sessStore != nil && sessKey != "" {
+		sessID = sessStore.Ensure(sessKey)
+		if st := sessStore.Snapshot(sessKey); st != nil {
+			sessCarryover = st.Carryover
+		}
+		if sessID != "" {
+			if sctx := SessionContext(sessCarryover, sessStore.Rounds(sessID, SessionReplayRounds)); sctx != "" {
+				if a.CallCarryover != nil {
+					carryover = sctx
 				} else {
-					log.Printf("agent task=%s 断点续跑：读回 %d 条历史", taskID, len(restored))
-				}
-				if a.Led != nil {
-					if _, err := a.Led.RecordDispatchEvent(ledger.DispatchEvent{
-						SessionID: a.RunSessionID, TaskID: taskID,
-						Kind:   ledger.DispatchEventSessionResume,
-						Detail: detail,
-					}); err != nil {
-						log.Printf("agent task=%s 记续跑事件失败: %v", taskID, err)
-					}
+					history = []stepRecord{{ToolID: "rollover", ExitCode: 0, Status: "success", Output: sctx}}
 				}
 			}
 		}
 	}
-	// runResumed 随本 Run 走：finishWithAnswer 靠它给 RunResult 打标
-	// （方向 b：网关据此决定硬底线①的续跑豁免）。
-	a.runResumed = resumed
-	// persistHistory 把本轮新进 msgHistory 的部分追加存盘（失败只记日志，
-	// 不阻塞任务）。defer 兜底所有返回点；循环顶部每轮也调一次，
-	// 这样 kill -9 时最多丢一轮（正在跑的那轮）。
-	persistHistory := func() {
-		if a.Sess == nil || a.RunSessionID == "" || a.RunStepNo <= 0 {
+	// 会话写回（defer：所有返回路径都经过，失败/中断也写回、不丢 token）：
+	// 追加一轮记录 → 更新 state；水位超阈值时会话级翻新一次（每任务最多 1 次）。
+	defer func() {
+		if sessStore == nil || sessKey == "" {
 			return
 		}
-		if len(msgHistory) <= persisted {
+		status := "done"
+		reply := ""
+		if err != nil {
+			status = "error"
+			reply = err.Error()
+		} else if res != nil {
+			status = res.Status
+			reply = res.ReplyDraft
+		}
+		arts := []string{}
+		for _, s := range history {
+			if s.ArtFile != "" {
+				arts = append(arts, s.ArtFile)
+			}
+		}
+		ch, usr := SplitSessionKey(sessKey)
+		if rerr := sessStore.RecordRound(sessKey, SessionRound{
+			TaskID: taskID, Channel: ch, User: usr,
+			TaskText: taskText, Reply: reply,
+			TokensIn: taskTokensIn, TokensOut: taskTokensOut,
+			Artifacts: arts, Status: status,
+		}); rerr != nil {
+			log.Printf("agent task=%s 会话写回失败: %v", taskID, rerr)
 			return
 		}
-		if err := a.Sess.AppendMessages(a.RunSessionID, a.RunStepNo, taskID, msgHistory[persisted:]); err != nil {
-			log.Printf("agent task=%s 会话历史存盘失败: %v", taskID, err)
+		water := int64(0)
+		sessID := ""
+		if st := sessStore.Snapshot(sessKey); st != nil {
+			water = st.CumTokens
+			sessID = st.SessionID
+		}
+		if water <= a.rolloverThreshold() {
 			return
 		}
-		persisted = len(msgHistory)
-	}
-	defer persistHistory()
-	// tools 是原生路径声明给模型的工具（派单 ToolIDs + expand + 记忆工具），
-	// 每任务只算一次（ToolIDs 在 Run 内不变）；但 expand 展开子类后发现
-	// 的新工具会动态追加（见 expandToolsToDeclare），所以 tools 是可变
-	// 的——每轮都用当前这份 tools 调模型。
-	var tools []llm.ToolDefinition
-	// declaredToolNames 是 tools 里已声明的工具名（动态补声明时去重用）。
-	declaredToolNames := map[string]bool{}
-	if native {
-		tools = a.declaredTools()
-		for _, t := range tools {
-			declaredToolNames[t.Function.Name] = true
+		// G3-4 号：翻新素材取本段全部轮次（含本轮刚写回的记录）。
+		co, ok := a.maybeRollover(ctx, taskID, taskText, water, history, carryover, sessStore.Rounds(sessID, 0))
+		if !ok && len(history) == 0 {
+			// DIRECT 轮：history 为空，旧入口门禁（:529）放过，改走 rounds 版入口。
+			// 写回已完成，本轮已在历史文件里；sessID 是写回后 Snapshot 的现值（即旧段号）。
+			// G3-4 号：DIRECT 翻新素材取全段，不只最近 6 轮；Run 开头重放仍取最近 6 轮（不改）。
+			rounds := sessStore.Rounds(sessID, 0)
+			co, ok = a.maybeRolloverDirect(ctx, taskID, taskText, water, sessCarryover, rounds, sessStore.HistoryPath(sessID))
 		}
-	}
-	history := []stepRecord{}
+		if !ok {
+			return
+		}
+		origin := "LLM 摘要"
+		if strings.Contains(co, "最近 6 轮原文（摘要模型两次失败") {
+			origin = "原文摘录"
+		}
+		if rerr := sessStore.Rollover(sessKey, NewSessionID(), co, origin, water); rerr != nil {
+			log.Printf("agent task=%s 会话翻新登记失败: %v（水位未清零，下次任务会重试翻新）", taskID, rerr)
+			return
+		}
+		log.Printf("agent task=%s 会话翻新：水位 %d 超阈值 %d，已换新号", taskID, water, a.rolloverThreshold())
+	}()
+	defer func() {
+		log.Printf("agent task=%s 水位峰值 prompt=%d token 翻新=%d 次", taskID, peakMax, rollovers)
+	}()
+	// 文件缓存（本任务内有效，任务结束即丢弃）。
+	fileCache := map[string]fileCacheEntry{}
 	completed := 0
-	// memBudget reset 点：每任务（每次 Run）新建一个补搜计数，
-	// search/read 各 3 次；任务结束即丢弃，新任务清零。
-	a.memBudget = &memory.SearchBudget{}
-	// 必读记忆全文预注入（2026-11-26 记忆召回整改）：
-	// 派单 must_read_memories 点名的记忆，执行开工时由代码直接读全文
-	// 拼进记忆摘要（进首轮尾巴，与摘要一起只带一次），不靠模型自己调工具。
-	// 每次读都记进 memBudget（与模型自己调 read_memory 同一个 3 次上限）。
-	if len(a.MustReadMemories) > 0 && a.Mem != nil {
-		memSummary = injectMustReadMemories(a.Mem, a.memBudget, a.MustReadMemories, memSummary)
-	}
-	// stepNo：实际执行过的工具步数（产物 step-N.txt 的编号；打包后一轮
-	// 可能跑多个工具，不能再用轮次号当文件名）。
-	stepNo := 0
+	stoppedBy := ""            // 19 号：刹车原因（"" / "budget" / "stalled"），综合成功时决定回 done 还是 partial
 	expandGapReported := false // 规则 1：每任务只报一次
 	// pendingListing：上一轮刚展开的完整列表，只在下一轮的尾巴里出现一次。
 	// 模型看过就能挑工具，之后 history 里只留一行带 ID 的摘要，不再重发全文。
 	pendingListing := ""
-	// tailMem：记忆摘要只在首轮进尾巴，首轮用完即清掉（每单只带一次）。
-	tailMem := memSummary
-	// noProgress：连续无进展轮数（失败、无输出、重复输出都算无进展）；
-	// 到 MaxNoProgressRounds（3 轮）即停手交回执，不许硬撑。
-	noProgress := 0
-	stalled := false
-	// consecutiveArgErrs：连续参数解析失败的轮数（CF 诊断中优）：
-	// 偶尔一次解析失败不算无进展，连续 ≥2 次才计 noProgress++，
-	// 给模型一次按示例纠正的机会。
-	consecutiveArgErrs := 0
-	// truncationNotice：上一轮被截断的提醒，进下一轮尾巴，用一次即清
-	// （Gemini 审阅中危：不要当 user 消息塞进 msgHistory——下一轮尾巴
-	// 本身也是 user 消息，两条连续 user 会打乱对话轮次；且截断轮的
-	// tailMem 已清空，提醒放尾巴里才不会丢）。
-	truncationNotice := ""
-	// lastOutputHash：每个工具最近一次成功输出的哈希（截断前原始输出），
-	// 用于判“重复输出”。原来比截断后 500 字的前缀——两个不同输出
-	// 前 500 字相同会被误判“重复”（CF 诊断中优）。
-	lastOutputHash := map[string]string{}
 	for iter := 1; iter <= maxIter; iter++ {
-		// P2-a：每轮开头把上一轮新进历史的部分落盘（kill -9 时最多丢一轮）。
-		persistHistory()
 		// 时间护栏：到预算就停下来综合已有成果，不让开放式任务无限烧下去。
 		if time.Since(start) > budget {
 			log.Printf("agent task=%s 到时间预算 %v，停下来综合", taskID, budget)
+			stoppedBy = "budget"
 			break
 		}
-		// 动态刹车：连续 3 轮无新产出或状态变化就停下来交回执。
-		if iter > 1 && noProgress >= MaxNoProgressRounds {
-			log.Printf("agent task=%s 无进展：连续 %d 轮无新产出，停下来交回执", taskID, MaxNoProgressRounds)
-			stalled = true
-			break
-		}
-		// 卡住判定（后备）：连续 5 轮失败/无产出就停下来综合已有成果。
+		// 卡住判定：连续 5 轮失败/无产出就停下来综合已有成果，不再硬撑。
 		// 能产出成果的任务不受步数限制，想跑多少轮就跑多少轮。
 		if iter > 1 && trailingFailures(history) >= MaxConsecutiveFailures {
 			log.Printf("agent task=%s 卡住：连续 %d 轮失败，停下来综合", taskID, MaxConsecutiveFailures)
+			stoppedBy = "stalled"
 			break
 		}
-		// 本轮尾巴：原生路径不含已跑步骤（结果在结构化历史里），
-		// 文本路径含已跑步骤（buildTail）。
-		var tail string
-		if native {
-			if iter == 1 {
-				if resumed {
-					// 断点续跑：存盘历史里已有首条 user 消息（任务正文 +
-					// 记忆摘要），不再重复追加；本轮尾巴为空，模型直接
-					// 看历史接着干。
-					tail = ""
-					// H-1（判错重干）：续跑且本轮是被打回重干时，新派单
-					// 正文（含 LastRedoReason）必须作为新 user 消息追加
-					// 到 msgHistory 末尾——否则模型只看到旧的“已完成”
-					// 历史，根本不知道自己被打回、错在哪，会原地复读
-					// 交活、0 新调用死循环。纯崩溃续跑（无重干原因）不
-					// 追加，模型直接看历史接着干。
-					if strings.TrimSpace(a.RunRedoReason) != "" {
-						redoMsg := "【重干提醒】上次这步没过关，被打回重干了，原因：" + strings.TrimSpace(a.RunRedoReason) + "。这次重新做，针对这个原因改，不要原样重犯；已经做对的部分不用重做。"
-						msgHistory = append(msgHistory, llm.Message{Role: "user", Content: redoMsg})
-					}
-				} else {
-					// 首轮：任务正文 + 记忆摘要进尾巴，同时作为首条 user
-					// 消息写进 msgHistory（Gemini 审阅中危）——第 2 轮起
-					// 记忆摘要仍在历史里可见，且消息顺序为 system → user →
-					// assistant，符合规范、利好 KV 缓存；尾巴本身不再重发
-					// （BuildMessages 会跳过空尾巴，不会发两遍）。
-					tail = buildTailNative(taskText, tailMem, feedback, pendingListing)
-					msgHistory = append(msgHistory, llm.Message{Role: "user", Content: tail})
-					tail = ""
-				}
-			} else {
-				// 第 2 轮起：只发新增信息，不重复任务正文与记忆摘要。
-				tail = buildTailNativeFollowup(feedback, pendingListing)
-			}
-		} else {
-			tail = buildTail(taskText, tailMem, feedback, history, pendingListing)
-		}
-		tailMem = ""        // 记忆摘要只带首轮：本轮用完即清，不再进下一轮
+		tail := buildTail(taskText, memSummary, history, pendingListing)
 		pendingListing = "" // 列表只展示一次：本轮看过后就清掉，不再进下一轮
-		// 截断提醒：上一轮被截断的提醒，进本轮尾巴，用一次即清。
-		if truncationNotice != "" {
-			tail += "\n" + truncationNotice
-			truncationNotice = ""
+		reply, tokensIn, tokensOut, err := a.callRound(taskID, frozen, carryover, tail)
+		taskTokensIn += tokensIn
+		taskTokensOut += tokensOut
+		if tokensIn > peak {
+			peak = tokensIn
 		}
-		var actions []Action
-		if native {
-			// 原生路径（P1）：工具声明给模型，模型回 tool_calls。
-			msg, finishReason, promptTokens, _, err := a.CallWithTools(taskID, frozen, tail, tools, msgHistory)
-			if err != nil {
-				return nil, fmt.Errorf("agent: 第 %d 轮模型调用失败: %w", iter, err)
+		if tokensIn > peakMax {
+			peakMax = tokensIn
+		}
+		if err != nil {
+			err = fmt.Errorf("agent: 第 %d 轮模型调用失败: %w", iter, err)
+			writeFailureReply(taskID, artDir, err, history)
+			return nil, err
+		}
+		// G2-13 号：每轮续一次命——刷新 inbox 行的 updated_ts，活任务
+		// 不被水位扫荡误判为死任务。续命失败只记日志，不中断任务。
+		// （Led 为 nil 时跳过：单测里不接账本的 Agent 也能跑。）
+		if a.Led != nil {
+			if terr := a.Led.TouchInboxRunningByTaskID(taskID); terr != nil {
+				log.Printf("agent task=%s 续命失败: %v", taskID, terr)
 			}
-			// P2-b：记会话水位（单次 prompt_tokens 的峰值），翻新阈值用。
-			// 失败只记日志、不阻塞任务；文本路径（callModel）不是生产
-			// 路径、不记（prompt_tokens 在 callModel 内部丢掉了）。
-			if a.Sess != nil && a.RunSessionID != "" && promptTokens > 0 {
-				if rerr := a.Sess.RecordTokens(a.RunSessionID, promptTokens); rerr != nil {
-					log.Printf("agent task=%s 会话水位记录失败: %v", taskID, rerr)
-				}
+		}
+		act, perr := parseAction(reply)
+		if perr != nil {
+			// 坏 JSON 重试一次：把“只返回 JSON”追加进尾巴再调。
+			retry, retryTokensIn, retryTokensOut, rerr := a.callRound(taskID, frozen, carryover, tail+"\n注意：上一轮回复不是合法 JSON，只返回 JSON 对象，不要加任何解释文字。")
+			taskTokensIn += retryTokensIn
+			taskTokensOut += retryTokensOut
+			if retryTokensIn > peak {
+				peak = retryTokensIn
 			}
-			// 截断拦截（P0-1）：本轮整轮作废，不执行、不交活。
-			// 截断提醒进下一轮尾巴（truncationNotice，用一次即清），
-			// 不当 user 消息塞进 msgHistory——本轮的 assistant 消息
-			// 作废、不进历史；提醒放尾巴里，下一轮模型用更短的回复重发。
-			// 首轮 user 消息已在 msgHistory 里，记忆摘要不会因截断丢失。
-			if finishReason == "length" {
-				history = append(history, stepRecord{ToolID: "model", Inputs: nil, ExitCode: -1, Status: "truncated", Output: "模型输出被截断（输出超限），本轮作废：不要重复已发出的工具调用，不要把截断的内容当答案；用更短的回复重发。"})
-				truncationNotice = "上一轮你的输出被截断了，本轮作废；请用更短的回复重发，不要重复已发出的工具调用，不要把截断的内容当答案。"
-				noProgress++
-				continue
+			if retryTokensIn > peakMax {
+				peakMax = retryTokensIn
 			}
-			// 内容过滤/空回复拦截（Gemini 审阅中危）：finish_reason 是
-			// content_filter，或正文为空且没调工具，都不当作交活——
-			// 直接交活会写一份空 reply.md 并返回 stopped。记一轮无进展，
-			// 让模型换个说法重发；连续 3 轮无进展由 noProgress 刹车停下。
-			if finishReason == "content_filter" || (len(msg.ToolCalls) == 0 && strings.TrimSpace(msg.Content) == "") {
-				history = append(history, stepRecord{ToolID: "model", Inputs: nil, ExitCode: -1, Status: "content_blocked", Output: "模型回复被内容过滤拦截或为空，本轮作废：换个说法重发，不要交空回复。"})
-				noProgress++
-				continue
+			if rerr != nil {
+				err = fmt.Errorf("agent: 第 %d 轮模型调用失败: %w", iter, rerr)
+				writeFailureReply(taskID, artDir, err, history)
+				return nil, err
 			}
-			// 不调工具只回正文 = 请求停下（P0-2 语义，与文本 answer 同）。
-			if len(msg.ToolCalls) == 0 {
-				// H-1：答复消息先追加进 msgHistory 再交活——否则答复
-				// 从不落盘，下次续跑读回的条数纹丝不动（prod-real-002
-				// 两次重试均 7 条的根因之一）。
-				msgHistory = append(msgHistory, msg)
-				return a.finishWithAnswer(ctx, taskID, taskText, memSummary, history, artDir, msg.Content, completed)
-			}
-			// 调了工具：assistant 消息（带 tool_calls）进结构化历史，
-			// 再转执行动作；参数解析失败的调用直接回填错误结果。
-			msgHistory = append(msgHistory, msg)
-			var argErrs map[string]string
-			actions, argErrs = toolCallsToActions(msg.ToolCalls)
-			for id, errmsg := range argErrs {
-				history = append(history, stepRecord{ToolID: "model", Inputs: nil, ExitCode: -1, Status: "argv_error", Output: errmsg})
-				msgHistory = append(msgHistory, llm.ToolMessage(id, errmsg))
-			}
-			if len(actions) == 0 {
-				// 本轮全是参数错误的调用：没有可执行的动作。
-				// 温和处理（CF 诊断中优）：偶尔一次解析失败不算无进展，
-				// 连续 ≥2 次解析失败才计 noProgress++（给模型一次
-				// 按示例纠正的机会，别一次小错就加速撞刹车）。
-				consecutiveArgErrs++
-				if consecutiveArgErrs >= 2 {
-					noProgress++
-				}
-				continue
-			}
-			// 本轮有可执行的动作：解析失败连败清零。
-			consecutiveArgErrs = 0
-		} else {
-			// 文本路径（旧）：模型回 JSON 文本，解析成动作。
-			reply, finishReason, err := a.callModel(taskID, frozen, tail)
-			if err != nil {
-				return nil, fmt.Errorf("agent: 第 %d 轮模型调用失败: %w", iter, err)
-			}
-			// 截断拦截（P0-1）：输出被截断时本轮整轮作废——不解析、不执行、
-			// 不交活。把截断原因喂回模型，让它用更短的回复重发；计入失败，
-			// 连续截断会撞刹车停下，绝不接受半截工具调用。
-			if finishReason == "length" {
-				history = append(history, stepRecord{ToolID: "model", Inputs: nil, ExitCode: -1, Status: "truncated", Output: "模型输出被截断（输出超限），本轮作废：不要重复已发出的工具调用，不要把截断的内容当答案；用更短的回复重发。"})
-				noProgress++
-				continue
-			}
-			var perr error
-			actions, perr = parseActions(reply)
+			act, perr = parseAction(retry)
 			if perr != nil {
-				// 坏 JSON 重试一次：把“只返回 JSON”追加进尾巴再调。
-				retry, retryFR, rerr := a.callModel(taskID, frozen, tail+"\n注意：上一轮回复不是合法 JSON，只返回 JSON 对象（单发一个对象，或打包最多 3 个互不依赖的 tool/expand 动作的数组），不要加任何解释文字。")
-				if rerr != nil {
-					return nil, fmt.Errorf("agent: 第 %d 轮模型调用失败: %w", iter, rerr)
+				// 两次都不是合法 JSON：模型明显在直接输出答案（而非调工具），
+				// 把重试的原话当答案收下，而不是直接报错、
+				// 丢掉已经调查到的成果。空串才算真失败。
+				if strings.TrimSpace(retry) == "" {
+					err = fmt.Errorf("agent: 第 %d 轮决定非法: %w", iter, perr)
+					writeFailureReply(taskID, artDir, err, history)
+					return nil, err
 				}
-				if retryFR == "length" {
-					history = append(history, stepRecord{ToolID: "model", Inputs: nil, ExitCode: -1, Status: "truncated", Output: "模型输出被截断（输出超限），本轮作废：不要重复已发出的工具调用，不要把截断的内容当答案；用更短的回复重发。"})
-					noProgress++
-					continue
-				}
-				actions, perr = parseActions(retry)
-				if perr != nil {
-					// 两次都不是合法 JSON：直接返回错误，任务失败。
-					// 绝不把模型原话当答案收下（006 的死法：非法 JSON 回执
-					// 被当成答案标 DONE）。Run 返回 error 时 runAgent 返回
-					// agent_error，网关标 FAILED，handle() 补写失败回信。
-					// 错误里不贴模型原话（可能含密钥），只写原因。
-					return nil, fmt.Errorf("agent: 第 %d 轮决定两次解析失败（非合法 JSON），任务失败: %w", iter, perr)
-				}
-			}
-			// 单发 answer：模型请求停下（P0-2）。
-			if len(actions) == 1 && actions[0].Action == "answer" {
-				return a.finishWithAnswer(ctx, taskID, taskText, memSummary, history, artDir, actions[0].Text, completed)
+				act = Action{Action: "answer", Text: strings.TrimSpace(retry)}
 			}
 		}
-		// 原生路径回填用（P1）：本轮执行前 history 的长度（执行后新增的
-		// 记录按顺序一一对应本轮的动作），以及本轮 expand 的完整列表
-		// （按 tool_call_id 暂存，执行完回填进 tool 消息）。
-		historyBefore := len(history)
-		expandListings := map[string]string{}
-		// 打包执行（1–3 个 tool/expand 动作；answer 只能单发，已在上面处理）。
-		// 先预解析全部 tool 动作：可调用性 + 参数拼装 + 是否不可逆。
-		// 不可逆动作绝不打包：包里只要有一个不可逆，整包拒掉、什么都不跑，
-		// 把原因喂回模型，让它单发重走。
-		type preparedTool struct {
-			act          Action
-			argv         []string
-			irreversible bool
-			builtin      bool  // 内置只读记忆工具（search_memory/read_memory）
-			preErr       error // resolve/argv 失败的原因（执行时直接记账，不再重跑）
+		// 翻新检查：峰值水位超阈值就翻新一次（每任务最多 2 次）。
+		// 放在“决定之后、动手之前”——模型已经决定交活（answer）时不翻，
+		// 不白烧一次摘要调用。翻新后 history 只剩摘要起点（A2 路径）
+		// 或摘要记录（history 路径），水位清零重新算。
+		if act.Action != "answer" && rollovers < MaxRolloverPerRun {
+			// G3-4 号：翻新素材取本段全部轮次（本任务尚未写回，Rounds 里只有往期轮次）。
+			var segRounds []SessionRound
+			if sessStore != nil && sessID != "" {
+				segRounds = sessStore.Rounds(sessID, 0)
+			}
+			if co, ok := a.maybeRollover(ctx, taskID, taskText, peak, history, carryover, segRounds); ok {
+				if a.CallCarryover != nil {
+					carryover = co
+					history = []stepRecord{}
+				} else {
+					carryover = ""
+					history = []stepRecord{{ToolID: "rollover", Inputs: nil, ExitCode: 0, Status: "success", Output: co}}
+				}
+				peak = 0
+				rollovers++
+			}
 		}
-		prepared := make([]preparedTool, len(actions))
-		batchHasIrreversible := false
-		for i, act := range actions {
-			if act.Action != "tool" {
-				continue
+		if act.Action == "answer" {
+			// 调查类任务：光一句短答不算交付，没有 report.md 就先综合一份。
+			if a.needsReport(taskID, history) {
+				report, serr := a.synthesize(ctx, taskID, taskText, memSummary, history, artDir, carryover)
+				if serr != nil {
+					log.Printf("agent task=%s synthesize: %v", taskID, serr)
+				} else {
+					a.detectGapsAtEnd(taskID, taskText, history, true)
+					return &RunResult{ReplyDraft: report, Status: "done", CompletedSteps: completed}, nil
+				}
 			}
-			// 内置只读记忆工具：进程内执行（见 runMemoryTool），不走
-			// ResolveTool/BuildArgv/executor——它们不在注册表里
-			// （注册表只列 executor 能跑的 CLI/service 工具），
-			// 也不参与不可逆打包判断（只读，永不打包拦截）。
-			if act.ToolID == "search_memory" || act.ToolID == "read_memory" {
-				prepared[i] = preparedTool{act: act, builtin: true}
-				continue
+			if err := os.WriteFile(filepath.Join(artDir, "reply.md"), []byte(act.Text), 0o600); err != nil {
+				err = fmt.Errorf("agent: 写 reply.md 失败: %w", err)
+				writeFailureReply(taskID, artDir, err, history)
+				return nil, err
 			}
-			if _, _, err := triage.ResolveTool(a.Reg, act.ToolID); err != nil {
-				prepared[i] = preparedTool{act: act, preErr: fmt.Errorf("工具不可用：%w", err)}
-				continue
+			a.detectGapsAtEnd(taskID, taskText, history, true)
+			return &RunResult{ReplyDraft: act.Text, Status: "done", CompletedSteps: completed}, nil
+		}
+		if act.Action == "expand" {
+			// 懒加载导航：只展开分类，不算干活、不记账。
+			// 展开成功记为 success（导航是进展，不是失败），这样连续失败
+			// 计数不会把“一直在找工具”误判成卡住；时间预算与 200 步
+			// 最后防线仍兜底无限展开。
+			var listing string
+			var err error
+			if act.Subcategory == "" {
+				listing, err = a.subcategoryList(act.Category)
+			} else {
+				listing, err = a.toolList(act.Category, act.Subcategory)
 			}
-			argv, err := llm.BuildArgv(a.Reg, act.ToolID, act.Inputs)
 			if err != nil {
-				prepared[i] = preparedTool{act: act, preErr: fmt.Errorf("参数拼装失败：%w", err)}
+				log.Printf("agent task=%s iter=%d expand %s/%s: %v", taskID, iter, act.Category, act.Subcategory, err)
+				history = append(history, stepRecord{ToolID: "expand", Inputs: []string{act.Category, act.Subcategory}, ExitCode: -1, Status: "expand_error", Output: "展开失败：" + err.Error()})
 				continue
 			}
-			irr, _ := executor.ClassifyIrreversible(argv)
-			prepared[i] = preparedTool{act: act, argv: argv, irreversible: irr}
-			if irr {
-				batchHasIrreversible = true
-			}
-		}
-		if len(actions) > 1 && batchHasIrreversible {
-			log.Printf("agent task=%s iter=%d 打包里有不可逆动作，整包拒掉", taskID, iter)
-			history = append(history, stepRecord{ToolID: "batch", Inputs: nil, ExitCode: -1, Status: "batch_rejected", Output: "打包里含不可逆动作（删东西/发东西/花钱），请单发"})
-			if native {
-				// 原生路径：整包被拒也要给每个 tool_call 回填结果再
-				// continue——assistant 消息（带 tool_calls）已进
-				// msgHistory，缺了 tool 回应下一轮调 API 直接报 400
-				// 协议错（Gemini 审阅高危）。回填内容与下面主回填块
-				// 的 batch 分支一致（每个调用同一条拒因）。
-				for _, act := range actions {
-					if act.ToolCallID == "" {
-						continue
-					}
-					msgHistory = append(msgHistory, llm.ToolMessage(act.ToolCallID, "打包里含不可逆动作（删东西/发东西/花钱），请单发"))
-				}
-			}
-			noProgress++
+			history = append(history, stepRecord{ToolID: "expand", Inputs: []string{act.Category, act.Subcategory}, ExitCode: 0, Status: "success", Output: a.expandSummary(act.Category, act.Subcategory)})
+			a.detectExpandGap(taskID, taskText, history, &expandGapReported)
+			pendingListing = listing // 完整列表只在下一轮展示一次，之后只留摘要
 			continue
 		}
-		// 本轮进展：任一动作产出新东西（展开成功、工具新输出）即算有进展。
-		roundProgress := false
-		for i, act := range actions {
-			if act.Action == "expand" {
-				// 懒加载导航：只展开分类，不算干活、不走监工、不记账。
-				// 展开成功记为 success（导航是进展，不是失败），这样连续失败
-				// 计数不会把“一直在找工具”误判成卡住；时间预算与步数外墙
-				// 仍兜底无限展开。
-				var listing string
-				var err error
-				if act.Subcategory == "" {
-					listing, err = a.subcategoryList(act.Category)
-				} else {
-					listing, err = a.toolList(act.Category, act.Subcategory)
-				}
-				if err != nil {
-					log.Printf("agent task=%s iter=%d expand %s/%s: %v", taskID, iter, act.Category, act.Subcategory, err)
-					history = append(history, stepRecord{ToolID: "expand", Inputs: []string{act.Category, act.Subcategory}, ExitCode: -1, Status: "expand_error", Output: "展开失败：" + err.Error()})
-					continue
-				}
-				history = append(history, stepRecord{ToolID: "expand", Inputs: []string{act.Category, act.Subcategory}, ExitCode: 0, Status: "success", Output: a.expandSummary(act.Category, act.Subcategory)})
-				a.detectExpandGap(taskID, taskText, history, &expandGapReported)
-				if native && act.ToolCallID != "" {
-					// 原生路径：完整列表回填进 tool 消息（模型调 expand
-					// 就是为了看列表，列表就是这次调用的结果），
-					// 不再走尾巴的 pendingListing（避免重复发两遍）。
-					expandListings[act.ToolCallID] = listing
-					// 动态补声明（Gemini 审阅高危）：展开到子类后，把该
-					// 子类下可用工具追加进 tools，下一轮模型才能真的调
-					// 它们——不补的话 tools 里没有这些工具名，真实 API
-					// 会拒调未声明的函数。
-					if act.Subcategory != "" {
-						tools = append(tools, a.expandToolsToDeclare(act.Category, act.Subcategory, declaredToolNames)...)
+		// 调工具：先过代码层可调用性，再拼参数，再执行。
+		if _, _, err := triage.ResolveTool(a.Reg, act.ToolID); err != nil {
+			log.Printf("agent task=%s iter=%d resolve %s: %v", taskID, iter, act.ToolID, err)
+			history = append(history, stepRecord{ToolID: act.ToolID, Inputs: act.Inputs, ExitCode: -1, Status: "resolve_error", Output: "工具不可用：" + err.Error()})
+			continue
+		}
+		argv, err := llm.BuildArgv(a.Reg, act.ToolID, act.Inputs)
+		if err != nil {
+			log.Printf("agent task=%s iter=%d argv %s: %v", taskID, iter, act.ToolID, err)
+			history = append(history, stepRecord{ToolID: act.ToolID, Inputs: act.Inputs, ExitCode: -1, Status: "argv_error", Output: "参数拼装失败：" + err.Error()})
+			continue
+		}
+		// 跨任务持久缓存：读文件工具先查缓存，命中直接跳过执行。
+		// 命中时把缓存的压缩输出构造成一次成功读的结果（StdoutFull 是缓存内容、
+		// StdoutTail 是它的末尾 20 行，与执行器口径一致），后面的产物落盘、
+		// history 截断、单任务缓存更新都走同一条路；账本里不记这次调用——
+		// 省掉的工具调用就是缓存的收益。
+		var res *executor.Result
+		cachePath := ""
+		cacheHit := false
+		if p, ok := a.readToolPath(taskID, act); ok {
+			cachePath = p
+			if a.FileCache != nil {
+				if hit, ok := a.FileCache.Lookup(p); ok {
+					cacheHit = true
+					res = &executor.Result{
+						TaskID: taskID, SessionID: a.SessionID, ToolID: act.ToolID,
+						ExitCode: 0, StdoutTail: tailLines(hit, 20),
+						Status: "success", StdoutFull: hit,
 					}
-				} else {
-					pendingListing = listing // 完整列表只在下一轮展示一次，之后只留摘要
+					log.Printf("agent task=%s iter=%d filecache hit %s", taskID, iter, p)
 				}
-				// 展开产出新列表，是“有新输出”，按 noProgress 定义算进展。
-				roundProgress = true
-				continue
 			}
-			// 调工具：预解析已过可调用性与参数拼装，这里只执行。
-			pre := prepared[i]
-			if pre.preErr != nil {
-				log.Printf("agent task=%s iter=%d %s 预解析失败: %v", taskID, iter, act.ToolID, pre.preErr)
-				status := "resolve_error"
-				if strings.HasPrefix(pre.preErr.Error(), "参数拼装失败") {
-					status = "argv_error"
+		}
+		if !cacheHit {
+			r, h, err := a.Ex.Run(executor.RunRequest{
+				TaskID: taskID, SessionID: a.SessionID, ToolID: act.ToolID,
+				Argv: argv, Timeout: executor.MaxTimeout,
+			})
+			if err != nil {
+				log.Printf("agent task=%s iter=%d run %s: %v", taskID, iter, act.ToolID, err)
+				// G4-22 号 A：执行层返回错误，摘掉该工具的已验证状态，
+				// 下次调用前重新探针，探针不过就拒绝调用。
+				if a.Reg != nil {
+					a.Reg.MarkUnverified(act.ToolID)
 				}
-				history = append(history, stepRecord{ToolID: act.ToolID, Inputs: act.Inputs, ExitCode: -1, Status: status, Output: pre.preErr.Error()})
+				history = append(history, stepRecord{ToolID: act.ToolID, Inputs: act.Inputs, ExitCode: -1, Status: "run_error", Output: "执行失败：" + err.Error()})
 				continue
-			}
-			// 重复执行拦截（P0-4）：同一工具+同一参数已连续失败 2 次，第 3 次
-			// 不再跑，逼模型换招或说明阻塞（CF 005 同一条命令连发 8 次的死法）。
-			if sameCommandFailedTwice(act.ToolID, act.Inputs, history) {
-				log.Printf("agent task=%s iter=%d %s 参数相同已连续失败 2 次，不再重跑", taskID, iter, act.ToolID)
-				history = append(history, stepRecord{ToolID: act.ToolID, Inputs: act.Inputs, ExitCode: -1, Status: "repeat_rejected", Output: "同一命令已连续失败 2 次，不再重跑；换别的工具、改参数，或说明被什么阻塞了。"})
-				continue
-			}
-			var res *executor.Result
-			var h *executor.Handle
-			if pre.builtin {
-				// 内置只读记忆工具：进程内同步调用（见 runMemoryTool），
-				// 没有后台句柄、不走监工；下面与 executor 结果共用
-				// 同一条产物落盘 + history 记账尾巴。
-				res = a.runMemoryTool(act)
-			} else {
-				var err error
-				res, h, err = a.Ex.Run(executor.RunRequest{
-					TaskID: taskID, SessionID: a.SessionID, ToolID: act.ToolID,
-					Argv: pre.argv, Timeout: executor.MaxTimeout, Text: taskText,
-				})
-				if err != nil {
-					// 监工已下线：不再有 HALT 打回；执行失败直接记 run_error。
-					log.Printf("agent task=%s iter=%d run %s: %v", taskID, iter, act.ToolID, err)
-					history = append(history, stepRecord{ToolID: act.ToolID, Inputs: act.Inputs, ExitCode: -1, Status: "run_error", Output: "执行失败：" + err.Error()})
-					continue
-				}
 			}
 			if h != nil {
 				// 长步骤：等后台跑完（下一步可能依赖它）。
-				r, werr := h.Wait()
+				waited, werr := h.Wait()
 				if werr != nil {
 					history = append(history, stepRecord{ToolID: act.ToolID, Inputs: act.Inputs, ExitCode: -1, Status: "wait_error", Output: "等后台失败：" + werr.Error()})
 					continue
 				}
-				res = r
+				r = waited
 			}
-			if res == nil {
+			if r == nil {
 				history = append(history, stepRecord{ToolID: act.ToolID, Inputs: act.Inputs, ExitCode: -1, Status: "no_result", Output: "执行无返回"})
 				continue
 			}
-			// 产物校验：exit 0 但 stdout 为空且无落盘，等于没拿到东西，记为失败。
-			noOutput := res.Status == "success" && strings.TrimSpace(res.StdoutTail) == "" && strings.TrimSpace(res.StdoutFull) == ""
-			if noOutput {
-				log.Printf("agent task=%s iter=%d %s exit=0 但无输出", taskID, iter, act.ToolID)
+			res = r
+		}
+		// 产物校验：exit 0 但 stdout 为空且无落盘，等于没拿到东西，记为失败。
+		noOutput := res.Status == "success" && strings.TrimSpace(res.StdoutTail) == "" && strings.TrimSpace(res.StdoutFull) == ""
+		if noOutput {
+			log.Printf("agent task=%s iter=%d %s exit=0 但无输出", taskID, iter, act.ToolID)
+		}
+		// 全文落产物，供复查。
+		content := res.StdoutFull
+		if strings.TrimSpace(res.StderrFull) != "" {
+			content += "\n--- stderr ---\n" + res.StderrFull
+		}
+		artPath := filepath.Join(artDir, fmt.Sprintf("step-%d.txt", iter))
+		if werr := os.WriteFile(artPath, []byte(content), 0o600); werr != nil {
+			log.Printf("agent task=%s iter=%d 写产物失败: %v", taskID, iter, werr)
+		}
+		out := res.StdoutTail
+		if len([]rune(out)) > 500 {
+			out = string([]rune(out)[:500])
+		}
+		// 文件缓存：这一步如果是读文件（inputs[0] 是已存在的文件），且该文件
+		// 在本任务里读过、mtime+大小都没变，就只留一行短占位，不再重发内容。
+		if len(act.Inputs) > 0 {
+			cand := act.Inputs[0]
+			if !filepath.IsAbs(cand) {
+				cand = filepath.Join(a.WorkDir(taskID), cand)
 			}
-			// 全文落产物，供复查。
-			content := res.StdoutFull
-			if strings.TrimSpace(res.StderrFull) != "" {
-				content += "\n--- stderr ---\n" + res.StderrFull
-			}
-			stepNo++
-			artPath := filepath.Join(artDir, fmt.Sprintf("step-%d.txt", stepNo))
-			if werr := os.WriteFile(artPath, []byte(content), 0o600); werr != nil {
-				log.Printf("agent task=%s iter=%d 写产物失败: %v", taskID, iter, werr)
-			}
-			out := res.StdoutTail
-			// M4 中期（2026-11-26；2026-11-26 放宽）：输出上限按工具分档——
-			// 文档/wiki/记忆类读取工具放宽到 20000 字（见 outputLimitForTool），
-			// 其余保持 6000 字。
-			limit := outputLimitForTool(act.ToolID)
-			if len([]rune(out)) > limit {
-				out = string([]rune(out)[:limit])
-				// 第二道锁（2026-11-24，ctxread 装机）：输出被截时提醒模型——
-				// 别用 cat/sed 整篇倒大文件，用 ctxread 先看结构/签名再按行号取原文。
-				// 固定文案（不带步骤号），不破坏“重复输出判无进展”。
-				out += fmt.Sprintf("\n……（输出已截到 %d 字；要看全文用 ctxread：先 ctxread <文件> 看结构，再 ctxread lines <起> <止> <文件> 取原文）", limit)
-			}
-			status := res.Status
-			if noOutput {
-				status = "no_output"
-			} else if res.Status == "success" {
-				completed++
-				// 重复输出判无进展：同一工具成功但输出与上次一字不差，
-				// 说明模型在原地打转，不算进展。比的是截断前原始输出
-				// 的哈希（CF 诊断中优），不是截断后 500 字的前缀。
-				rawHash := sha256.Sum256([]byte(res.StdoutFull + "\x00" + res.StderrFull))
-				h := hex.EncodeToString(rawHash[:])
-				if prev, ok := lastOutputHash[act.ToolID]; ok && prev == h {
-					log.Printf("agent task=%s iter=%d %s 输出与上次相同，算无进展", taskID, iter, act.ToolID)
+			if fi, serr := os.Stat(cand); serr == nil && fi.Mode().IsRegular() {
+				if prev, ok := fileCache[cand]; ok && prev.mtimeNano == fi.ModTime().UnixNano() && prev.size == fi.Size() {
+					out = fmt.Sprintf("[文件未变：%s，内容见第 %d 步]", cand, prev.step)
 				} else {
-					lastOutputHash[act.ToolID] = h
-					roundProgress = true
-				}
-			}
-			history = append(history, stepRecord{
-				ToolID: act.ToolID, Inputs: act.Inputs,
-				ExitCode: res.ExitCode, Status: status, Output: out, NoOutput: noOutput,
-			})
-			log.Printf("agent task=%s iter=%d %s exit=%d status=%s", taskID, iter, act.ToolID, res.ExitCode, status)
-		}
-		// 原生路径：执行结果按 tool_call_id 回填进结构化历史（P1）。
-		// 执行循环里每个动作恰好产生一条 history 记录（顺序一致），
-		// 按顺序一一对应；expand 的回填内容是完整列表（不是摘要），
-		// 模型调 expand 就是为了看它。
-		// 整包被拒时只有一条 batch 记录，每个调用都回填同一条拒因。
-		// 动作数与记录数对不上（不应发生）时，每个调用回填一条通用结果，
-		// 保证每个 tool_call 都有回应，不丢协议。
-		if native {
-			newEntries := history[historyBefore:]
-			if len(newEntries) == 1 && newEntries[0].ToolID == "batch" {
-				for _, act := range actions {
-					if act.ToolCallID == "" {
-						continue
-					}
-					msgHistory = append(msgHistory, llm.ToolMessage(act.ToolCallID, newEntries[0].Output))
-				}
-			} else if len(newEntries) == len(actions) {
-				for i, act := range actions {
-					if act.ToolCallID == "" {
-						continue
-					}
-					content := toolResultText(newEntries[i])
-					if act.Action == "expand" {
-						if listing, ok := expandListings[act.ToolCallID]; ok {
-							content = listing
-						}
-					}
-					msgHistory = append(msgHistory, llm.ToolMessage(act.ToolCallID, content))
-				}
-			} else {
-				for _, act := range actions {
-					if act.ToolCallID == "" {
-						continue
-					}
-					msgHistory = append(msgHistory, llm.ToolMessage(act.ToolCallID, "执行结果未记录，请换招或说明阻塞。"))
+					fileCache[cand] = fileCacheEntry{mtimeNano: fi.ModTime().UnixNano(), size: fi.Size(), step: iter}
 				}
 			}
 		}
-		if roundProgress {
-			noProgress = 0
-		} else {
-			noProgress++
+		// G4-22 号 A（补位）：runCmd 把启动失败等都折成 failure 结果、
+		// 不返回 error，只钩 run_error 分支摘不到真正坏掉的工具——
+		// 执行结果本身是失败时也摘一次 verified，下次调用前重新探针。
+		if res.Status == "failure" && a.Reg != nil {
+			a.Reg.MarkUnverified(act.ToolID)
 		}
+		// G4-9 号：执行成功但记账失败——按成功进 history，不记 run_error，
+		// 不算连续失败（trailingFailures 只认 success 断链），只在结果
+		// 尾部加一句标注，让模型知道执行成功了、不要重跑。
+		if res.LedgerErr != "" && res.Status == "success" {
+			out += "\n（注：本次执行已成功，但记账失败：" + res.LedgerErr + "，账本里查不到这次执行）"
+		}
+		status := res.Status
+		if noOutput {
+			status = "no_output"
+		} else if res.Status == "success" {
+			completed++
+		}
+		history = append(history, stepRecord{
+			ToolID: act.ToolID, Inputs: act.Inputs,
+			ExitCode: res.ExitCode, Status: status, Output: out, NoOutput: noOutput,
+			ArtFile: artPath,
+		})
+		// 不命中且执行成功：把这次读的输出写进跨任务缓存，供以后任务命中。
+		// 失败、无输出、超 24KB、凭证路径都不进缓存（Store 里再拦一道）。
+		if !cacheHit && cachePath != "" && a.FileCache != nil && res.Status == "success" && !noOutput {
+			a.FileCache.Store(cachePath, res.StdoutFull, taskID)
+		}
+		log.Printf("agent task=%s iter=%d %s exit=%d status=%s", taskID, iter, act.ToolID, res.ExitCode, status)
 	}
 	// 停下：要么卡住（连续失败），要么碰到最后防线。先看调查后是否缺交付报告：
-	// 缺就综合一份；综合出来的报告同样只算停下（stopped），完成与否由
-	// runAgent 的网关验货决定。综合失败或本来就不需要报告，才回步骤汇总。
+	// 缺就综合一份，综合出来算交付完成；综合失败或本来就不需要报告，
+	// 才回步骤汇总。
 	if a.needsReport(taskID, history) {
-		report, serr := a.synthesize(ctx, taskID, taskText, memSummary, history, artDir)
+		report, serr := a.synthesize(ctx, taskID, taskText, memSummary, history, artDir, carryover)
 		if serr == nil {
 			log.Printf("agent task=%s 停下后综合出报告", taskID)
 			a.detectGapsAtEnd(taskID, taskText, history, true)
-			a.checkpointShard(taskID, artDir)
-			return &RunResult{ReplyDraft: report, Status: "stopped", CompletedSteps: completed, ShardNo: a.ShardNo, Resumed: resumed}, nil
+			status := "done"
+			if stoppedBy != "" {
+				// 19 号：时间预算 / 卡住刹车后综合成功，不是自然做完，回 partial
+				status = "partial"
+			}
+			return &RunResult{ReplyDraft: report, Status: status, CompletedSteps: completed}, nil
 		}
 		log.Printf("agent task=%s synthesize: %v", taskID, serr)
 	}
@@ -1667,22 +1185,11 @@ func (a *Agent) Run(ctx context.Context, taskID, taskText, memSummary, feedback 
 		fmt.Fprintf(&b, "%d. %s → exit=%d status=%s\n", i+1, s.ToolID, s.ExitCode, s.Status)
 	}
 	b.WriteString("请根据以上结果继续处理，或告诉用户还差什么。")
-	// 出站硬扫描：步骤汇总落盘（计划步写 step-<n>-reply.md，其余写
-	// reply.md，见 replyFileName）并作为 ReplyDraft 回传。
-	replyText, n, blocked := sanitize.ScrubOutbound(b.String())
-	if n > 0 || blocked {
-		log.Printf("agent task=%s 出站脱敏：掩码 %d 处，整封拦截=%v", taskID, n, blocked)
-	}
-	if err := os.WriteFile(filepath.Join(artDir, a.replyFileName()), []byte(replyText), 0o600); err != nil {
-		log.Printf("agent task=%s 写 %s 失败: %v", taskID, a.replyFileName(), err)
+	if err := os.WriteFile(filepath.Join(artDir, "reply.md"), []byte(b.String()), 0o600); err != nil {
+		log.Printf("agent task=%s 写 reply.md 失败: %v", taskID, err)
 	}
 	a.detectGapsAtEnd(taskID, taskText, history, false)
-	status := "max_iterations"
-	if stalled {
-		status = "stalled" // 动态刹车：连续 3 轮无新产出，停下来交回执
-	}
-	a.checkpointShard(taskID, artDir)
-	return &RunResult{ReplyDraft: replyText, Status: status, CompletedSteps: completed, ShardNo: a.ShardNo, Resumed: resumed}, nil
+	return &RunResult{ReplyDraft: b.String(), Status: "max_iterations", CompletedSteps: completed}, nil
 }
 
 // WorkDir 返回任务的工作目录（与规划器旧口径一致）。

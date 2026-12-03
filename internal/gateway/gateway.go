@@ -36,15 +36,29 @@ import (
 	"sync"
 	"time"
 
+	"007-super-agent/internal/agent"
 	"007-super-agent/internal/config"
 	"007-super-agent/internal/executor"
 	"007-super-agent/internal/ledger"
 )
 
-// staleThreshold 是未确认重排的阈值（第 14 步 B-06）：
+// staleThreshold 是未确认重排的阈值（第 14 步 B-06，G2-13 号）：
 // RUNNING 行超此时长未确认且 retry_count==0，自动重排 1 次。
-// 与 watchdog.CheckQueue 的 1800 秒告警口径同值。
-const staleThreshold = 1800 * time.Second
+// 算式 = DefaultTimeBudget(900 秒) + MaxTimeout(1800 秒) + 300 秒缓冲 = 3000 秒。
+// 最坏时间线：一轮在预算将尽时（t=899 秒）开始调工具，单步最长 1800 秒，
+// 跑到约 2700 秒；阈值 3000 秒留足余量。预算或单步上限一改，阈值跟着走。
+// 注意：executor.MaxTimeout 是 var，不能进 const，所以这里是 var（包初始化时算一次）。
+// 与 watchdog.CheckQueue 的 1800 秒告警口径不再同值——告警是告警，重排是重排。
+var staleThreshold = agent.DefaultTimeBudget + executor.MaxTimeout + 300*time.Second
+
+// WatchdogDeadline 是 RUNNING 行的终结期限（线 A，R 批 37 号入树）：
+// 取走时写 deadline，超过仍未收到终态回执的，由网关外部看门狗置为 TIMEOUT。
+// 值 1800 秒 = 2026-11-24 编译生产看门狗二进制时的 staleThreshold
+// （备份 commit e008c6c：const staleThreshold = 1800 * time.Second，
+// WatchdogDeadline = staleThreshold）。现行 staleThreshold 已是 var、
+// G2-13 号后为 3000 秒，不能再进 const；为与生产二进制行为一致，
+// 这里钉死 1800 秒，不跟着 staleThreshold 走。
+const WatchdogDeadline = 1800 * time.Second
 
 // sweepInterval 是水位扫荡周期：重排超期 RUNNING 行 + 补捞内存里没有的
 // PENDING 行（崩溃重放的边角）。
@@ -52,15 +66,12 @@ const sweepInterval = 60 * time.Second
 
 // Envelope 是入站任务信封（WakeEnvelope 的最小字段集）。
 type Envelope struct {
-	TaskID string `json:"task_id"`
-	Text   string `json:"text"`          // 用户原话
-	Source string `json:"source"`        // 来源，如 muse-link
-	TS     string `json:"ts"`            // RFC3339 UTC
-	Seq    int64  `json:"seq,omitempty"` // 发信方给的入站序号；0 表示没给，不做去重
-	// SessionID 是会话号（P2-a，可空）：为空时默认等于 TaskID。
-	// 会话是跨任务的长期上下文载体（plan_state + 步历史按它落盘）；
-	// 进程级会话号（daemon.session）与它是两回事，别混。
-	SessionID string `json:"session_id,omitempty"`
+	TaskID     string `json:"task_id"`
+	Text       string `json:"text"`                  // 用户原话
+	Source     string `json:"source"`                // 来源，如 muse-link
+	TS         string `json:"ts"`                    // RFC3339 UTC
+	Seq        int64  `json:"seq,omitempty"`         // 发信方给的入站序号；0 表示没给，不做去重
+	SessionKey string `json:"session_key,omitempty"` // 跨任务会话 key（如 wecom:<door_id>）；空表示全新会话，不读写 state
 }
 
 // Receipt 是立即返回的回执（不等待执行结果）。
@@ -71,32 +82,6 @@ type Receipt struct {
 	Merged   bool   `json:"merged,omitempty"`
 }
 
-// Outcome 是 handler 向网关报告的终态（线 A：四终态收口）。
-// State 为空表示“尚未终结”（执行仍在后台继续，前置等回执超时），
-// 网关不标终态，行保持 RUNNING，由看门狗 deadline 兜底。
-// 其余一切未知值一律按 FAILED 处理，绝不默认 DONE。
-type Outcome struct {
-	State  string // DONE / FAILED / REJECTED / ""（未终结）
-	Reason string // 人话原因（记日志）
-}
-
-// 终态取值（与 ledger inbox_queue 的终态同值）。
-const (
-	OutcomeDone     = ledger.InboxDone     // 真完成且有产物（handler 须先验收产物）
-	OutcomeFailed   = ledger.InboxFailed   // 执行失败
-	OutcomeRejected = ledger.InboxRejected // 前置校验拒绝（派单核心指令超限等）
-	OutcomeTimeout  = ledger.InboxTimeout  // 看门狗超时置位（只由看门狗写，handler 不返回）
-)
-
-// WatchdogDeadline 是 RUNNING 行的终结期限（线 A）：取走时写 deadline，
-// 超过仍未收到终态回执的，由网关外部看门狗置为 TIMEOUT。
-// 与水位重排阈值 staleThreshold 同值 1800 秒（前置等回执 960 秒 +
-// 执行 900 秒预算 + 余量），合法长任务跑不完这个数。
-const WatchdogDeadline = staleThreshold
-
-// HandlerFunc 是网关 worker 调的任务处理函数：返回终态 Outcome。
-type HandlerFunc func(Envelope) Outcome
-
 // Watermark 是队列三水位快照（seen/acked/最久未确认）。
 type Watermark struct {
 	Seen           int64
@@ -106,27 +91,28 @@ type Watermark struct {
 }
 
 type pendingItem struct {
-	env       Envelope
-	firstSeen time.Time
-	merged    int   // 合并进来的同 task_id 信数（不含首封）
-	mergeOpen bool  // 首封后又来了同 task_id 追加信，正在合并窗口内
-	seq       int64 // 入站序号（0 表示没给）
-	rowID     int64 // inbox_queue 行 id（0 表示没落盘，如 led 为 nil）
-	running   bool  // 是否已把 inbox 行标过 RUNNING（放回重取时不再重复标）
+	env           Envelope
+	firstSeen     time.Time
+	merged        int      // 合并进来的同 task_id 信数（不含首封）
+	appendedTexts []string // 合并进来的追加信原文（G2-23 号；take 时拼进 env.Text）
+	mergeOpen     bool     // 首封后又来了同 task_id 追加信，正在合并窗口内
+	seq           int64    // 入站序号（0 表示没给）
+	rowID         int64    // inbox_queue 行 id（0 表示没落盘，如 led 为 nil）
+	running       bool     // 是否已把 inbox 行标过 RUNNING（放回重取时不再重复标）
+	resultStatus  string   // handler 返回的 L1 状态（G1-1 号：agent_error 时 finish 标 FAILED）
+	panicMsg      string   // handler panic 的值（G1-6 号：finish 写失败回执与 fail_reason 用）
 }
 
 // Gateway 是双车道入口网关：HTTP 收信 → 落盘/合并/排队 → 双车道处理。
 type Gateway struct {
 	cfg     *config.Config
 	led     *ledger.Ledger
-	handler HandlerFunc
-	// dataDir 是数据目录（artifacts/<taskID>/reply.md 落盘处），
-	// 供水位扫荡给重排耗尽的任务写失败回信；为空时只标 FAILED、不写回信。
-	dataDir string
+	handler func(Envelope) string
 
 	mu      sync.Mutex
 	pending map[string]*pendingItem
-	order   []string // 待处理 task_id 的 FIFO 顺序
+	running map[string]*pendingItem // 已取走、正在跑的项（G2-14 号 b：取走后同 task_id 再投直接拒，不并发；finish 时注销，网关重启即空）
+	order   []string                // 待处理 task_id 的 FIFO 顺序
 	seen    int64
 	acked   int64
 
@@ -144,14 +130,13 @@ type Gateway struct {
 	done chan struct{}
 }
 
-// New 建网关。handler 由双车道 worker 并发调用，调用方须保证 handler
+// New 建网关。handler 由双车道 worker 并发调用，返回 L1 状态串（供 finish 标 DONE/FAILED），调用方须保证 handler
 // 自身并发安全（memory.Store、ledger、executor 均已串行化）。
-// handler 返回终态 Outcome：DONE 须先验收产物；空 Outcome 表示执行
-// 仍在后台继续，网关不标终态（看门狗 deadline 兜底）。
-func New(cfg *config.Config, led *ledger.Ledger, handler HandlerFunc) *Gateway {
+func New(cfg *config.Config, led *ledger.Ledger, handler func(Envelope) string) *Gateway {
 	return &Gateway{
 		cfg: cfg, led: led, handler: handler,
 		pending:  map[string]*pendingItem{},
+		running:  map[string]*pendingItem{},
 		fastSem:  make(chan struct{}, 2),
 		heavySem: make(chan struct{}, 1),
 		stop:     make(chan struct{}),
@@ -164,14 +149,6 @@ func (g *Gateway) SetSession(sessionID string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.sessionID = sessionID
-}
-
-// SetDataDir 设数据目录（main.go 在 Start 前调）：水位扫荡给重排耗尽的
-// 任务写失败回信用；测试里不设则只标 FAILED、不写回信。
-func (g *Gateway) SetDataDir(dir string) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	g.dataDir = dir
 }
 
 // debounce 返回首封防抖时长（配置缺失时默认 3 秒）。
@@ -231,8 +208,15 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad json", http.StatusBadRequest)
 		return
 	}
-	if env.TaskID == "" || env.Text == "" {
+	if env.TaskID == "" || strings.TrimSpace(env.Text) == "" {
 		http.Error(w, "task_id and text are required", http.StatusBadRequest)
+		return
+	}
+	// 050 号：task_id 超长（>200 字符）直接 400。artifacts 目录按 task_id 建，
+	// 单个路径组件上限 255 字节，282 字符的 task_id 会建目录失败；超长 id
+	// 不进账本、不建目录。200 字符整通过。
+	if len([]rune(env.TaskID)) > 200 {
+		http.Error(w, "task_id too long", http.StatusBadRequest)
 		return
 	}
 	if env.TS == "" {
@@ -267,6 +251,17 @@ func (g *Gateway) enqueue(env Envelope) (merged, full bool, err error) {
 	if it, ok := g.pending[env.TaskID]; ok && time.Since(it.firstSeen) < g.cfg.MergeWindow {
 		it.merged++
 		it.mergeOpen = true
+		// G2-23 号：合并时把追加信文本留下来（appendedTexts），不丢；
+		// take 时再拼进 env.Text 交给 handler。只记日志，不写账本行
+		// （合并的本意就是不建新行）。
+		it.appendedTexts = append(it.appendedTexts, env.Text)
+		log.Printf("gateway merge task=%s merged=%d appended_chars=%d", env.TaskID, it.merged, len([]rune(env.Text)))
+		return true, false, nil
+	}
+	// 1b. 取走后同 task_id 再投（G2-14 号 b，选项 i：拒绝/合并回执）：
+	// 该任务正在跑，不建新行、不并发，回 merged:true（调用方当作已合并），记日志。
+	if _, ok := g.running[env.TaskID]; ok {
+		log.Printf("gateway enqueue task=%s already running, rejected as merged", env.TaskID)
 		return true, false, nil
 	}
 	// 2. 容量检查放落盘之前：满了直接 503，不写脏行。
@@ -278,7 +273,7 @@ func (g *Gateway) enqueue(env Envelope) (merged, full bool, err error) {
 	if g.led != nil {
 		id, inserted, derr := g.led.EnqueueInbox(ledger.InboxRecord{
 			SessionID: g.sessionID, TaskID: env.TaskID, Seq: env.Seq,
-			Source: env.Source, Text: env.Text,
+			Source: env.Source, Text: env.Text, SessionKey: env.SessionKey,
 		})
 		if derr != nil {
 			return false, false, derr
@@ -289,7 +284,37 @@ func (g *Gateway) enqueue(env Envelope) (merged, full bool, err error) {
 		rowID = id
 	}
 	// 4. 进内存队列。
-	g.pending[env.TaskID] = &pendingItem{env: env, firstSeen: time.Now(), seq: env.Seq, rowID: rowID}
+	newIt := &pendingItem{env: env, firstSeen: time.Now(), seq: env.Seq, rowID: rowID}
+	if old, ok := g.pending[env.TaskID]; ok && old.running {
+		// G2-14 号 a（网关收尾）：被取走后又放回自旋的旧项（running==true，
+		// 合并窗口已过期才走到这一步）。旧项不能就这么被覆盖丢掉：旧文本
+		// 按 putBack 合并分支的既有逻辑并进新项（appendedTexts + merged
+		// 计数 + 日志），旧行标 FAILED + fail_reason，并注销旧条的
+		// running 登记（putBack 自旋时已注销，这里是兜底）。
+		// 只处理自旋旧项：从未取走的新项（running==false）仍走旧行为。
+		newIt.appendedTexts = append(newIt.appendedTexts, old.env.Text)
+		newIt.merged += old.merged
+		log.Printf("gateway putBack task=%s dropped old text len=%d, merged into new item row=%d", env.TaskID, len([]rune(old.env.Text)), rowID)
+		if g.running[env.TaskID] == old {
+			delete(g.running, env.TaskID)
+		}
+		if g.led != nil && old.rowID > 0 {
+			reason := "putBack merged into pending item"
+			if rowID > 0 {
+				reason = fmt.Sprintf("putBack merged into %d", rowID)
+			}
+			_ = g.led.MarkInboxFailedReason(old.rowID, reason)
+		}
+		// 旧项在 order 里留下的占位 id 已无对应内存项：清掉再追加，
+		// 免得 order 里同一 task_id 出现两次。
+		for i, oid := range g.order {
+			if oid == env.TaskID {
+				g.order = append(g.order[:i], g.order[i+1:]...)
+				break
+			}
+		}
+	}
+	g.pending[env.TaskID] = newIt
 	g.order = append(g.order, env.TaskID)
 	return false, false, nil
 }
@@ -344,8 +369,8 @@ func (g *Gateway) pick() *pendingItem {
 }
 
 // take 把一条从待处理里摘出来（调用方须持有锁），并把它的 inbox 行标 RUNNING。
-// 标 RUNNING 的同时写 deadline（线 A：取走时刻 + WatchdogDeadline），
-// 超期未终结的由网关外部看门狗置为 TIMEOUT。
+// 同时登记进 running 表（G2-14 号 b），并把合并窗口内追加的信拼进 env.Text
+// （G2-23 号）；拼完清掉 appendedTexts，放回重取时不再重复拼。
 func (g *Gateway) take(id string) *pendingItem {
 	it := g.pending[id]
 	delete(g.pending, id)
@@ -355,30 +380,89 @@ func (g *Gateway) take(id string) *pendingItem {
 			break
 		}
 	}
-	if it != nil && g.led != nil && it.rowID > 0 && !it.running {
+	if it == nil {
+		return nil
+	}
+	if len(it.appendedTexts) > 0 {
+		var b strings.Builder
+		b.WriteString(it.env.Text)
+		b.WriteString("\n\n[60 秒内追加的消息]\n")
+		for i, t := range it.appendedTexts {
+			if i > 0 {
+				b.WriteString("\n---\n")
+			}
+			b.WriteString(truncateAppended(t))
+		}
+		it.env.Text = b.String()
+		it.appendedTexts = nil
+	}
+	g.running[id] = it
+	if g.led != nil && it.rowID > 0 && !it.running {
 		if err := g.led.MarkInboxRunning(it.rowID); err != nil {
 			log.Printf("gateway take task=%s: 标 RUNNING 失败: %v", it.env.TaskID, err)
-		} else if err := g.led.SetInboxDeadline(it.rowID, time.Now().Add(WatchdogDeadline)); err != nil {
-			log.Printf("gateway take task=%s: 写 deadline 失败: %v", it.env.TaskID, err)
 		}
 		it.running = true
 	}
 	return it
 }
 
+// truncateAppended 截断单封追加信到约 2000 字，超了注明截断（G2-23 号）。
+func truncateAppended(s string) string {
+	const limit = 2000
+	if r := []rune(s); len(r) > limit {
+		return string(r[:limit]) + "\n[以上追加消息已截断，只保留前 2000 字]"
+	}
+	return s
+}
+
+// safeTaskID 把 task_id 清成文件名安全串（G2-23 号回执文件名用）：
+// "/"、"\"、".." 都换成 "_"，防目录穿越；空串时用 "notask"。
+func safeTaskID(taskID string) string {
+	safe := strings.ReplaceAll(taskID, "/", "_")
+	safe = strings.ReplaceAll(safe, "\\", "_")
+	safe = strings.ReplaceAll(safe, "..", "_")
+	if safe == "" {
+		safe = "notask"
+	}
+	return safe
+}
+
 // putBack 把一条放回队首（Fast 车道满了派不出去时用，下轮再试）。
 func (g *Gateway) putBack(it *pendingItem) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if _, ok := g.pending[it.env.TaskID]; ok {
+	if newIt, ok := g.pending[it.env.TaskID]; ok {
 		// 已有同 task 项（取走后又有新信入队）：丢弃旧条。
 		// 旧条的 inbox 行已被 take() 标过 RUNNING（不是 PENDING），
 		// 不处理会幽灵 RUNNING 30 分钟直到水位扫荡才重排；这里直接
 		// 标 FAILED（任务内容由新的同 task 信继续承载），不留幽灵行。
+		// G2-14 号 a：丢旧条之前先保旧文本——旧信原文（take 时已把
+		// 它自己的追加信拼进 env.Text）追加进新项的 appendedTexts，
+		// merged 计数并进新项，并记一行日志；旧行仍标 FAILED，
+		// fail_reason 写清并入的新行 id（复用 G1-6 号的 fail_reason 列）。
+		newIt.appendedTexts = append(newIt.appendedTexts, it.env.Text)
+		newIt.merged += it.merged
+		log.Printf("gateway putBack task=%s dropped old text len=%d, merged into new item row=%d", it.env.TaskID, len([]rune(it.env.Text)), newIt.rowID)
+		// 旧条已取走、已在 running 表里登记：丢弃时一并注销，免得
+		// 新项跑完之前同 task_id 的新信一直被 running 表挡住。
+		if g.running[it.env.TaskID] == it {
+			delete(g.running, it.env.TaskID)
+		}
 		if g.led != nil && it.rowID > 0 {
-			_ = g.led.MarkInboxFailed(it.rowID)
+			reason := "putBack merged into pending item"
+			if newIt.rowID > 0 {
+				reason = fmt.Sprintf("putBack merged into %d", newIt.rowID)
+			}
+			_ = g.led.MarkInboxFailedReason(it.rowID, reason)
 		}
 		return
+	}
+	// G2-14 号 a（网关收尾）：放回自旋的项并未真正开跑，running 表不得
+	// 再报“在跑”；否则自旋期间同 task_id 的新信在 enqueue 的 running
+	// 检查处被当成 merged 丢掉，新信永远建不了新行。注销后新信可落盘
+	// 建新行，旧文本由 enqueue 的接管分支并进新项。
+	if g.running[it.env.TaskID] == it {
+		delete(g.running, it.env.TaskID)
 	}
 	g.pending[it.env.TaskID] = it
 	g.order = append([]string{it.env.TaskID}, g.order...)
@@ -404,16 +488,16 @@ func (g *Gateway) processLane(it *pendingItem) {
 	defer g.inflight.Done()
 	done := make(chan struct{})
 	var panicked bool
-	var outcome Outcome
 	go func() {
 		defer close(done)
 		defer func() {
 			if r := recover(); r != nil {
 				panicked = true
+				it.panicMsg = fmt.Sprint(r)
 				log.Printf("gateway handler panic task=%s: %v", it.env.TaskID, r)
 			}
 		}()
-		outcome = g.handler(it.env)
+		it.resultStatus = g.handler(it.env)
 	}()
 	timer := time.NewTimer(g.laneMigrationOrDefault())
 	defer timer.Stop()
@@ -423,7 +507,7 @@ func (g *Gateway) processLane(it *pendingItem) {
 		// 一个槽位后永不释放，从第三条起 tryDispatch 永远走 putBack，
 		// 循环里反复取回又放回，队列彻底堵死（2026-11-17 实测）。
 		<-g.fastSem
-		g.finish(it, outcome, panicked)
+		g.finish(it, panicked)
 		return
 	case <-timer.C:
 		// 长任务：释放 Fast 槽位，转 Heavy 车道记账。
@@ -434,17 +518,23 @@ func (g *Gateway) processLane(it *pendingItem) {
 			<-g.heavySem
 		case <-done:
 		}
-		g.finish(it, outcome, panicked)
+		g.finish(it, panicked)
 		return
 	}
 }
 
-// finish 收尾：写回执文件 → 记 acked 与水位 → inbox 行按 handler 报告的
-// 终态标 DONE/FAILED/REJECTED（线 A：四终态收口）。
-// 默认判定为 FAILED，只有 handler 明确报告 DONE（且已验收产物）才标 DONE；
-// handler 崩溃一律 FAILED；终态为空（执行仍在后台继续）时不标终态，
-// 行保持 RUNNING，由看门狗 deadline 兜底。
-func (g *Gateway) finish(it *pendingItem, outcome Outcome, panicked bool) {
+// finish 收尾：写回执文件 → 记 acked 与水位 → inbox 行标 DONE/FAILED →
+// panic 写失败回执（6 号）→ 写 plan_state 终态信号（7 号）。
+func (g *Gateway) finish(it *pendingItem, panicked bool) {
+	// G2-14 号 b：注销 running 登记。finish 是 processLane 全部路径的收口
+	// （Fast 完成与转 Heavy 后都调 finish，handler panic 也一样），
+	// 所以放这里能覆盖 panic 路径。只注销登记的正是本项时——水位重排的
+	// 副本若已取走，running 里是副本，不动它。
+	g.mu.Lock()
+	if g.running[it.env.TaskID] == it {
+		delete(g.running, it.env.TaskID)
+	}
+	g.mu.Unlock()
 	now := time.Now().UTC()
 	rec := map[string]any{
 		"received": now.Format(time.RFC3339),
@@ -456,37 +546,28 @@ func (g *Gateway) finish(it *pendingItem, outcome Outcome, panicked bool) {
 	_ = os.MkdirAll(dir, 0700)
 	var rb [3]byte
 	_, _ = rand.Read(rb[:])
-	name := fmt.Sprintf("%d-%s.json", now.UnixMilli(), hex.EncodeToString(rb[:]))
+	// G2-23 号：回执文件名带 task_id（毫秒-task_id-随机），按任务可查。
+	name := fmt.Sprintf("%d-%s-%s.json", now.UnixMilli(), safeTaskID(it.env.TaskID), hex.EncodeToString(rb[:]))
 	if b, err := json.Marshal(rec); err == nil {
 		_ = os.WriteFile(filepath.Join(dir, name), b, 0600)
 	}
+	g.mu.Lock()
+	g.acked++
+	g.mu.Unlock()
+	g.recordWatermark(false)
+	failed := panicked || it.resultStatus == "agent_error"
 	if g.led != nil && it.rowID > 0 {
 		var err error
-		terminal := true
-		switch {
-		case panicked:
+		if panicked {
+			reason := it.panicMsg
+			if len([]rune(reason)) > 500 {
+				reason = string([]rune(reason)[:500])
+			}
+			err = g.led.MarkInboxFailedReason(it.rowID, reason)
+		} else if it.resultStatus == "agent_error" {
 			err = g.led.MarkInboxFailed(it.rowID)
-		case outcome.State == OutcomeRejected:
-			err = g.led.MarkInboxRejected(it.rowID)
-		case outcome.State == OutcomeDone:
+		} else {
 			err = g.led.MarkInboxDone(it.rowID)
-		case outcome.State == OutcomeFailed:
-			err = g.led.MarkInboxFailed(it.rowID)
-		case outcome.State == "":
-			// 执行仍在后台继续，不标终态、不记 acked，
-			// 行保持 RUNNING，看门狗 deadline 到时再置位。
-			log.Printf("gateway finish task=%s: 执行仍在继续，不标终态（看门狗 deadline 兜底）", it.env.TaskID)
-			terminal = false
-		default:
-			// 未知终态一律按 FAILED 处理，绝不默认 DONE。
-			log.Printf("gateway finish task=%s: 未知终态 %q，按 FAILED 处理", it.env.TaskID, outcome.State)
-			err = g.led.MarkInboxFailed(it.rowID)
-		}
-		if terminal {
-			g.mu.Lock()
-			g.acked++
-			g.mu.Unlock()
-			g.recordWatermark(false)
 		}
 		if err != nil {
 			// “不是 RUNNING 行”是预期竞态：水位重排的副本已先确认，
@@ -494,15 +575,73 @@ func (g *Gateway) finish(it *pendingItem, outcome Outcome, panicked bool) {
 			if strings.Contains(err.Error(), "不是 RUNNING 行") {
 				log.Printf("gateway finish task=%s: inbox 行已由重排副本确认，忽略", it.env.TaskID)
 			} else {
-				log.Printf("gateway finish task=%s: 标终态失败: %v", it.env.TaskID, err)
+				log.Printf("gateway finish task=%s: 标 DONE/FAILED 失败: %v", it.env.TaskID, err)
 			}
 		}
+	}
+	// 6 号：panic 的任务写一份失败回执（与 1 号共用 agent.WriteFailureReply），不重试。
+	if panicked {
+		artDir := filepath.Join(g.cfg.ResolveDataDir(), "artifacts", it.env.TaskID)
+		agent.WriteFailureReply(it.env.TaskID, artDir, fmt.Errorf("任务处理时内部出错：%s，请重发一次", it.panicMsg))
+	}
+	// 7 号：终态信号写 plan_state.json。reply.md 在 handler 里已落盘，
+	// 这里写终态时回执已在，桥读到终态不会先于回执。
+	planStatus := "DONE"
+	if failed {
+		planStatus = "FAILED"
+	}
+	writePlanState(g.cfg.ResolveDataDir(), it.env.TaskID, planStatus)
+}
+
+// writePlanState 写终态信号 data/sessions/<task_id>/plan_state.json（7 号）：
+// 只写在 finish 一处；status 只取 DONE / FAILED 两个值；tmp+rename 原子写，0600；
+// 目录不存在时 MkdirAll；写失败只记日志，不阻塞 finish。task_id 进路径前先清掉
+// 分隔符，防目录穿越；文件里的 task_id 仍写原值。
+func writePlanState(dataDir, taskID, status string) {
+	safe := strings.ReplaceAll(taskID, "/", "_")
+	safe = strings.ReplaceAll(safe, "\\", "_")
+	safe = strings.ReplaceAll(safe, "..", "_")
+	dir := filepath.Join(dataDir, "sessions", safe)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		log.Printf("gateway plan_state task=%s: 建目录失败: %v", taskID, err)
 		return
 	}
-	g.mu.Lock()
-	g.acked++
-	g.mu.Unlock()
-	g.recordWatermark(false)
+	payload, err := json.Marshal(map[string]string{
+		"task_id":    taskID,
+		"status":     status,
+		"updated_ts": time.Now().UTC().Format(time.RFC3339),
+	})
+	if err != nil {
+		log.Printf("gateway plan_state task=%s: 编码失败: %v", taskID, err)
+		return
+	}
+	tmp, err := os.CreateTemp(dir, ".plan_state-*.tmp")
+	if err != nil {
+		log.Printf("gateway plan_state task=%s: 建临时文件失败: %v", taskID, err)
+		return
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(payload); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		log.Printf("gateway plan_state task=%s: 写临时文件失败: %v", taskID, err)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		log.Printf("gateway plan_state task=%s: 关临时文件失败: %v", taskID, err)
+		return
+	}
+	if err := os.Chmod(tmpName, 0o600); err != nil {
+		_ = os.Remove(tmpName)
+		log.Printf("gateway plan_state task=%s: 改权限失败: %v", taskID, err)
+		return
+	}
+	if err := os.Rename(tmpName, filepath.Join(dir, "plan_state.json")); err != nil {
+		_ = os.Remove(tmpName)
+		log.Printf("gateway plan_state task=%s: 改名失败: %v", taskID, err)
+		return
+	}
 }
 
 // enqueueReplay 把一行 inbox 行重新推进内存队列（启动重放 / 水位重排用）。
@@ -516,7 +655,7 @@ func (g *Gateway) enqueueReplay(r ledger.InboxRow) {
 		it.merged++
 		return
 	}
-	env := Envelope{TaskID: r.TaskID, Text: r.Text, Source: r.Source, TS: r.TS, Seq: r.Seq}
+	env := Envelope{TaskID: r.TaskID, Text: r.Text, Source: r.Source, TS: r.TS, Seq: r.Seq, SessionKey: r.SessionKey}
 	g.pending[r.TaskID] = &pendingItem{
 		env: env, firstSeen: time.Now().Add(-g.debounce()),
 		seq: r.Seq, rowID: r.ID,
@@ -559,10 +698,7 @@ func (g *Gateway) ReplayInbox() (int, error) {
 }
 
 // sweepStale 每 60 秒扫荡水位（第 14 步 B-06）：
-// (a) 超 1800 秒未确认且重排次数未用完（retry_count < MaxInboxRequeues，
-// 最多重排 2 次）的 RUNNING 行自动重排并记账；
-// (a2) 超 1800 秒未确认且重排次数已用完的行直接置 FAILED 并写失败回信，
-// 绝不让“重排 → 重写 deadline”无限死循环；
+// (a) 超 staleThreshold（G2-13 号：3000 秒）未确认且 retry_count==0 的 RUNNING 行自动重排 1 次并记账；
 // (b) 补捞内存里没有的 PENDING 行（崩溃重放的边角、合并丢行后的自愈）。
 func (g *Gateway) sweepStale() {
 	if g.led == nil {
@@ -581,28 +717,6 @@ func (g *Gateway) sweepStale() {
 			r.RetryCount++
 			g.enqueueReplay(r)
 			g.recordRequeue(r)
-		}
-	}
-	// 重排次数已用完仍超期的行：不再重排，直接 FAILED + 失败回信。
-	exhausted, err := g.led.ListExhaustedStaleInbox(staleThreshold)
-	if err != nil {
-		log.Printf("gateway sweep exhausted: %v", err)
-	} else {
-		for _, r := range exhausted {
-			if err := g.led.MarkInboxFailed(r.ID); err != nil {
-				log.Printf("gateway sweep task=%s: 耗尽置 FAILED 失败: %v", r.TaskID, err)
-				continue
-			}
-			g.mu.Lock()
-			dataDir := g.dataDir
-			g.mu.Unlock()
-			if dataDir != "" {
-				reason := fmt.Sprintf("任务多次重排仍未确认（已重排 %d 次，超 %d 次上限），网关已将其置为 FAILED；如需重试，请重新派单。", r.RetryCount, ledger.MaxInboxRequeues)
-				if werr := writeFailureReply(dataDir, r, reason); werr != nil {
-					log.Printf("gateway sweep task=%s: 耗尽失败回信写失败: %v", r.TaskID, werr)
-				}
-			}
-			g.recordExhausted(r)
 		}
 	}
 	pending, err := g.led.ListInboxByStatus(ledger.InboxPending)
@@ -632,31 +746,11 @@ func (g *Gateway) recordRequeue(r ledger.InboxRow) {
 		Command:   "requeue stale inbox",
 		ExitCode:  0,
 		Status:    "success",
-		ErrHead: fmt.Sprintf("task=%s seq=%d 1800 秒未确认，自动重排（retry_count %d→%d，上限 %d 次）",
-			r.TaskID, r.Seq, r.RetryCount-1, r.RetryCount, ledger.MaxInboxRequeues),
+		ErrHead: fmt.Sprintf("task=%s seq=%d %d 秒未确认，自动重排 1 次（retry_count 0→1）",
+			r.TaskID, r.Seq, int64(staleThreshold/time.Second)),
 	})
 	if err != nil {
 		log.Printf("gateway requeue record task=%s: %v", r.TaskID, err)
-	}
-}
-
-// recordExhausted 把一次重排耗尽置 FAILED 写进 execution_ledger。
-func (g *Gateway) recordExhausted(r ledger.InboxRow) {
-	if g.led == nil {
-		return
-	}
-	_, err := g.led.RecordExecution(ledger.ExecutionRecord{
-		SessionID: g.sessionID,
-		TaskID:    r.TaskID,
-		ToolID:    "watchdog-requeue-exhausted",
-		Command:   "fail exhausted stale inbox",
-		ExitCode:  0,
-		Status:    "failed",
-		ErrHead: fmt.Sprintf("task=%s seq=%d 1800 秒未确认且已重排 %d 次（达 %d 次上限），直接置 FAILED 并写失败回信",
-			r.TaskID, r.Seq, r.RetryCount, ledger.MaxInboxRequeues),
-	})
-	if err != nil {
-		log.Printf("gateway exhausted record task=%s: %v", r.TaskID, err)
 	}
 }
 

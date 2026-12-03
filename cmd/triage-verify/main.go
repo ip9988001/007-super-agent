@@ -14,7 +14,7 @@ func stubModelCall(taskID, frozen, tail string) (string, int64, int64, error) {
 	if strings.Contains(tail, "天气") {
 		return `{"route":"DIRECT","tool_id":"","reason":"常识问答"}`, 120, 20, nil
 	}
-	return `{"route":"META","tool_id":"","reason":"改自身定时任务"}`, 120, 20, nil
+	return `{"route":"AGENT","tool_id":"","reason":"改自身定时任务"}`, 120, 20, nil
 }
 func main() {
 	rg, err := registry.Load(os.Args[1])
