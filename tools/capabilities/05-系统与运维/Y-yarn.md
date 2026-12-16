@@ -1,3 +1,6 @@
+> 路径校准 2026-12-04：本文里的路径已按 007 本机（/root/super-agent-007）改过；标注 ⟨本机无: …⟩ 的是三号专有、本机没有的组件。
+> 「实际效果／坑」段落里的进程名、行号、耗时来自三号实测，**尚未在 007 重测**，引用时以本机实跑为准。
+
 # yarn
 ## 一句话
 yarn 1.22.22（**classic 1.x**，不是 berry 2+）已经装好，和 npm 10.9.9 共用同一个 node v22.23.4；本机/本项目**不用它**，一律 npm。
@@ -10,7 +13,7 @@ yarn 1.22.22（**classic 1.x**，不是 berry 2+）已经装好，和 npm 10.9.9
 - `yarn --version` 会顺带打 `(node:9965) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental`：node 24 侧代理告警，无害
 
 ## 怎么调
-结论先行：**别用**。项目里只有 `package-lock.json` 生态（`/data/node_modules`、`/data/bot-gateway.js`、`/data/node_modules/.bin/pi`）。
+结论先行：**别用**。项目里只有 `package-lock.json` 生态（`⟨本机无: /data/node_modules⟩`、`/root/wecom-aibot-conn/bridge.py`、`⟨本机无: /data/node_modules/.bin/pi⟩`）。
 ```bash
 npm -v && node -v                 # 需要确认运行时版本，用这两条
 npm ls -g --depth=0               # 看全局装了什么

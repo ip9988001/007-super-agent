@@ -1,6 +1,9 @@
+> 路径校准 2026-12-04：本文里的路径已按 007 本机（/root/super-agent-007）改过；标注 ⟨本机无: …⟩ 的是三号专有、本机没有的组件。
+> 「实际效果／坑」段落里的进程名、行号、耗时来自三号实测，**尚未在 007 重测**，引用时以本机实跑为准。
+
 # scrapling
 ## 一句话
-抓取框架 v0.5，两条通道：CLI（`/data/tools/uv/bin/scrapling`）和 MCP server（16 个工具，已挂在 pi 里）。反爬/stealth 渲染/会话保持都在这。
+抓取框架 v0.5，两条通道：CLI（`/usr/local/bin`）和 MCP server（16 个工具，已挂在 pi 里）。反爬/stealth 渲染/会话保持都在这。
 
 ## 实际效果（实测 2026-10-26）
 - `scrapling --version` → `Scrapling, version 0.5` ✅

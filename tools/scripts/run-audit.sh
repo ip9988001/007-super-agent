@@ -7,10 +7,17 @@
 #   退出码 0=无候选 1=有候选 2=用法错误 3=引擎异常
 set -uo pipefail
 
-export XDG_CACHE_HOME="${XDG_CACHE_HOME:-/data/cache}"
+# 仓库根：本脚本在 tools/scripts/ 下，往上两级就是 /root/super-agent-007。
+# 2026-12-04 路径校准：原先写死的三号路径（/data/workspace/…、/data/cache、/data/audit-out）
+# 在本机不存在，统一改成仓库内位置；仍可用同名环境变量覆盖。
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$ROOT/data/cache}"
 mkdir -p "$XDG_CACHE_HOME" 2>/dev/null || true
-LOCAL_RULES_DIR="${SEMGREP_RULES_DIR:-/data/workspace/semgrep-rules}"
-EXTRA_YAML="${SEMGREP_EXTRA:-/data/workspace/security-audit-skill/rules/extra.yaml}"
+# 规则库放仓库外（/root/semgrep-rules）：里面全是 .go/.py 规则样本，
+# 放进 Go 模块会让 `go build ./...` 把它们当包编译。
+LOCAL_RULES_DIR="${SEMGREP_RULES_DIR:-/root/semgrep-rules}"
+EXTRA_YAML="${SEMGREP_EXTRA:-$ROOT/tools/security-audit-skill/rules/extra.yaml}"
 
 REFRESH=0; MODE="local"; POS=()
 for a in "$@"; do
@@ -28,7 +35,7 @@ if [ -z "$TARGET" ] || [ ! -e "$TARGET" ]; then
   exit 2
 fi
 
-OUT_DIR="${OUT_DIR:-/data/audit-out}"
+OUT_DIR="${OUT_DIR:-$ROOT/work/audit-out}"
 mkdir -p "$OUT_DIR"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 RAW="$OUT_DIR/semgrep-$STAMP.json"
@@ -45,8 +52,11 @@ if [ "$REFRESH" = "1" ]; then
   rm -f "$XDG_CACHE_HOME/semgrep_version" 2>/dev/null || true
 fi
 
-REMOTE_RULES=(--config p/default --config p/secrets --config p/sql-injection --config "$EXTRA_YAML")
-LOCAL_RULES=(--config "$LOCAL_RULES_DIR/javascript" --config "$LOCAL_RULES_DIR/python" --config "$LOCAL_RULES_DIR/generic" --config "$EXTRA_YAML")
+EXTRA_CFG=()
+[ -f "$EXTRA_YAML" ] && EXTRA_CFG=(--config "$EXTRA_YAML")
+
+REMOTE_RULES=(--config p/default --config p/secrets --config p/sql-injection "${EXTRA_CFG[@]}")
+LOCAL_RULES=(--config "$LOCAL_RULES_DIR/javascript" --config "$LOCAL_RULES_DIR/python" --config "$LOCAL_RULES_DIR/generic" "${EXTRA_CFG[@]}")
 EXCL=(--exclude node_modules --exclude .git --exclude dist --exclude build --exclude vendor)
 
 run_scan() { # $1 = 标签, 其余 = 规则参数

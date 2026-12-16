@@ -17,6 +17,7 @@ package nativetools
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -26,6 +27,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -199,10 +201,42 @@ func toolBash(ctx context.Context, args []string, dir string) (string, string, i
 	if dir != "" {
 		cmd.Dir = dir
 	}
+	// 2026-12-07 修（P1）：这三行是 executor.runCmd 早有、toolBash 漏了的。
+	// ① Setpgid：子进程自成一组，超时能按组杀，不留 PPID=1 的孤儿
+	//    （实测抓到 3 个孤儿 bash，最久 6.7 天；executor 包 import 了本包，
+	//    不能反向复用它的 killProcessGroup，这里照抄同一口径）。
+	// ② WaitDelay：bash 退出后若有后台子进程（setsid nohup ... &）还持有
+	//    stdout/stderr 管道，Wait 会一直等管道 EOF——实测一条 native:bash
+	//    跑了 13217 秒（cap 是 600 秒）。5 秒后强制返回。
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = 5 * time.Second
 	var stdout, stderr strings.Builder
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
+	// ③ CommandContext 超时只杀 bash 本体，孙进程要按进程组补刀。
+	if cctx.Err() == context.DeadlineExceeded {
+		if cmd.Process != nil {
+			killNativeGroup(cmd.Process.Pid)
+		}
+		msg := strings.TrimSpace(stderr.String())
+		note := "bash: 超时 600s，已杀整个进程组（含 setsid 子进程）"
+		if msg != "" {
+			note += "\n" + msg
+		}
+		return stdout.String(), note, -1
+	}
+	if errors.Is(err, exec.ErrWaitDelay) {
+		// bash 本体已退出，只是有后台子进程还持着 stdout/stderr 管道、
+		// WaitDelay 到点了。这不是失败：命令跑完了，输出也在。按本体退出码
+		// 算，后台进程按设计保留（模型常需要它起个服务再 curl）。executor.runCmd
+		// 对 WaitDelay 也是同一口径：直接返回、不杀组。
+		code := 0
+		if cmd.ProcessState != nil {
+			code = cmd.ProcessState.ExitCode()
+		}
+		return stdout.String(), stderr.String(), code
+	}
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			return stdout.String(), stderr.String(), exitErr.ExitCode()
@@ -210,6 +244,20 @@ func toolBash(ctx context.Context, args []string, dir string) (string, string, i
 		return stdout.String(), fmt.Sprintf("bash: 启动失败: %v", err), 1
 	}
 	return stdout.String(), stderr.String(), 0
+}
+
+// killNativeGroup 杀整个进程组（负 pgid）：先 SIGTERM 给一次体面退出，
+// 2 秒后 SIGKILL。与 executor.killProcessGroup 同一口径（那边因 import
+// 方向不能直接复用）。pgid 已退出时 kill 返回 ESRCH，正常。
+func killNativeGroup(pgid int) {
+	if pgid <= 0 {
+		return
+	}
+	_ = syscall.Kill(-pgid, syscall.SIGTERM)
+	time.Sleep(2 * time.Second)
+	if err := syscall.Kill(-pgid, syscall.SIGKILL); err != nil && err != syscall.ESRCH {
+		fmt.Printf("nativetools: 杀进程组 %d 失败: %v\n", pgid, err)
+	}
 }
 
 // ---------- write ----------

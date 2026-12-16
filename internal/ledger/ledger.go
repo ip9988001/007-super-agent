@@ -56,6 +56,7 @@ func Open(path string) (*Ledger, error) {
 	for _, col := range []struct{ name, typ string }{
 		{"stage_no", "INTEGER NOT NULL DEFAULT 0"},
 		{"artifact_path", "TEXT NOT NULL DEFAULT ''"},
+		{"mode", "TEXT NOT NULL DEFAULT ''"}, // 全功能模式审计：记录该次执行走的档位
 	} {
 		var n int
 		if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('execution_ledger') WHERE name = ?`, col.name).Scan(&n); err != nil {
@@ -194,6 +195,7 @@ type ExecutionRecord struct {
 	Status       string // 为空时按 ExitCode 推导
 	StageNo      int    // 第 14 步 B-06：长任务已完成 Stage 号，0 表示非分片记录
 	ArtifactPath string // 第 14 步 B-06：该 Stage 的落盘产物路径
+	Mode         string // 执行档位：unrestricted / safe
 }
 
 // RecordExecution 写一行执行回执。失败返回错误。
@@ -209,11 +211,11 @@ func (l *Ledger) RecordExecution(r ExecutionRecord) (int64, error) {
 	}
 	res, err := l.db.Exec(`INSERT INTO execution_ledger
 		(ts, session_id, task_id, tool_id, command, exit_code, stdout_tail, err_head,
-		 duration_ms, status, stage_no, artifact_path)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 duration_ms, status, stage_no, artifact_path, mode)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		time.Now().UTC().Format(time.RFC3339), r.SessionID, r.TaskID, r.ToolID,
 		r.Command, r.ExitCode, lastLines(r.StdoutTail, 20), truncateRunes(r.ErrHead, 600),
-		r.DurationMs, r.Status, r.StageNo, r.ArtifactPath)
+		r.DurationMs, r.Status, r.StageNo, r.ArtifactPath, r.Mode)
 	if err != nil {
 		return 0, fmt.Errorf("ledger insert execution_ledger: %w", err)
 	}
@@ -776,10 +778,10 @@ func (l *Ledger) RecordStage(r StageRecord) (int64, error) {
 	}
 	res, err := l.db.Exec(`INSERT INTO execution_ledger
 		(ts, session_id, task_id, tool_id, command, exit_code, stdout_tail, err_head,
-		 duration_ms, status, stage_no, artifact_path)
-		VALUES (?, ?, ?, ?, ?, 0, '', '', 0, 'success', ?, ?)`,
+		 duration_ms, status, stage_no, artifact_path, mode)
+		VALUES (?, ?, ?, ?, ?, 0, '', '', 0, 'success', ?, ?, ?)`,
 		time.Now().UTC().Format(time.RFC3339), r.SessionID, r.TaskID, r.ToolID,
-		cmd, r.StageNo, r.ArtifactPath)
+		cmd, r.StageNo, r.ArtifactPath, "")
 	if err != nil {
 		return 0, fmt.Errorf("ledger insert stage: %w", err)
 	}

@@ -1,3 +1,6 @@
+> 路径校准 2026-12-04：本文里的路径已按 007 本机（/root/super-agent-007）改过；标注 ⟨本机无: …⟩ 的是三号专有、本机没有的组件。
+> 「实际效果／坑」段落里的进程名、行号、耗时来自三号实测，**尚未在 007 重测**，引用时以本机实跑为准。
+
 # rea
 ## 一句话
 逆向/二进制分析总控 CLI **6.8.0**（175 命令 / 229 MCP 工具）；provider 靠**环境变量**注册，ghidra + jadx 已就绪，ida/hopper/kuna 缺。
@@ -26,7 +29,7 @@ rea doctor --format json         # 所有命令支持 toon/json/yaml/md
 ## 坑
 **`scope.providers: []` 不是"没识别到 provider"** —— 它是「本次调用方要求哪些 provider」，只有 `rea doctor --provider X` 时才填；audit-wide 模式下必然为空。
 > **根因结论：ghidra / jadx 什么都不缺，已经注册并被识别。** 靠的是三个环境变量：
-> `GHIDRA_INSTALL_DIR=/data/tools/ghidra`、`REA_JADX_MCP_JAR=/data/workspace/rea/third_party/jadx-headless-mcp/build/libs/jadx-headless-mcp-0.7.1-all.jar`、`JAVA_HOME=/data/tools/jdk25`。
+> `GHIDRA_INSTALL_DIR=/data/tools/ghidra`、`REA_JADX_MCP_JAR=⟨本机无: /data/workspace/rea/third_party/jadx-headless-mcp/build/libs/jadx-headless-mcp-0.7.1-all.jar⟩`、`JAVA_HOME=/data/tools/jdk25`。
 > `healthy: false` 的真凶是两条 **core 检查**（与 provider 无关）：
 > ① `skill:identity` = config_drift（exposed skill 未安装）；
 > ② `registration:pi` = config_drift，因为 `/root/.pi/agent/mcp.json` **文件根本不存在**。

@@ -21,6 +21,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"007-super-agent/internal/ledger"
 )
 
 const (
@@ -50,7 +52,9 @@ type SessionPrev struct {
 
 // SessionState 是一条会话的状态（state 文件里 key → 这一条）。
 type SessionState struct {
-	SessionID    string        `json:"session_id"`
+	SessionID string `json:"session_id"`
+	// Title 是会话标题：首轮任务原话前 40 字（旧 state 文件缺这个字段=空）。
+	Title        string        `json:"title,omitempty"`
 	LastTokens   int64         `json:"last_tokens"`
 	CumTokens    int64         `json:"cum_tokens"`
 	Carryover    string        `json:"carryover"`
@@ -104,6 +108,8 @@ type SessionStore struct {
 	// keyMu/keyLocks 是 G3-3 号的按 key 锁：与短操作锁 mu 分开，绝不复用 mu。
 	keyMu    sync.Mutex
 	keyLocks map[string]*sync.Mutex
+	// Ledger 可选：注入后 SessionDetail 会给每轮补上模型费用（厘）。
+	Ledger *ledger.Ledger
 }
 
 // NewSessionStore 建一个会话存取：启动时读盘。
@@ -379,6 +385,9 @@ func (s *SessionStore) RecordRound(key string, r SessionRound) error {
 	st.CumTokens += r.TokensIn + r.TokensOut
 	st.Turns++
 	st.LastAt = r.TS
+	if st.Title == "" && strings.TrimSpace(r.TaskText) != "" {
+		st.Title = truncateRunes(titleText(r.TaskText), 40)
+	}
 	return s.saveLocked()
 }
 

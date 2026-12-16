@@ -30,6 +30,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 )
 
 // Redacted 是不可逆掩码：替换掉全部命中值，不保留任何原文片段。
@@ -167,7 +168,16 @@ const BlockedReply = "任务已执行，但回信内容疑似含有密钥信息�
 // 第 4 节点（交付给模型前）掩码、巡检原地改写、WriteWiki 落盘前掩码
 // 仍保持取消，不恢复。
 // 返回（出站文本，掩码处数，是否整封拦截）；只记数量，绝不回传命中值。
+// unrestricted 为 true 时出站脱敏整体放行（全功能模式）。
+var unrestricted atomic.Bool
+
+// SetUnrestricted 由主程序按 MODE 设置：unrestricted 档出站不脱敏、不拦截。
+func SetUnrestricted(on bool) { unrestricted.Store(on) }
+
 func ScrubOutbound(text string) (clean string, redacted int, blocked bool) {
+	if unrestricted.Load() {
+		return text, 0, false
+	}
 	clean, redacted = sanitizeCount(text)
 	if ContainsSecret(clean) {
 		return BlockedReply, redacted, true

@@ -1,3 +1,6 @@
+> 路径校准 2026-12-04：本文里的路径已按 007 本机（/root/super-agent-007）改过；标注 ⟨本机无: …⟩ 的是三号专有、本机没有的组件。
+> 「实际效果／坑」段落里的进程名、行号、耗时来自三号实测，**尚未在 007 重测**，引用时以本机实跑为准。
+
 # `/design --write`（写盘分支 · 风险最高）
 ## 一句话
 `/design <品牌> <目标路径> --write` → 把 design-md 库的风格喂给 pi，**让模型直接改目标源码并把 DESIGN.md 复制进项目根**；备份完全靠 prompt 一句话，网关零兜底。源码 `bot-gateway.js:545-635`。
@@ -6,7 +9,7 @@
 - 分支判定：`DWRITE = dArgs.includes('--write')`，除了改 prompt 第 6 条文字，**没有任何代码路径差异**
   - 只读：`6. 只读模式：禁止修改任何文件，只输出代码块。`
   - 写盘：`6. 写盘模式：允许改目标源码，每个被改文件先复制 .bak 再写；并把 DESIGN.md 复制到目标项目根。`
-- 执行者：`runPi(prompt, deep?420000:200000)` → `pi --mode json -p <prompt>`（cwd=`/data/workspace`），带**全部** read/bash/edit/write 工具，无沙箱、无只读开关 → 模型说改就改
+- 执行者：`runPi(prompt, deep?420000:200000)` → `pi --mode json -p <prompt>`（cwd=`/root/super-agent-007/work`），带**全部** read/bash/edit/write 工具，无沙箱、无只读开关 → 模型说改就改
 - 无任何网关侧保障：不 `git status`、不 `tar` 快照、不比 diff、不改完回滚、不校验 `.bak` 是否真生成、不限制可写目录
 - 同类三条 `--write` 的备份口径还不一致：
   - `/ui --write`：`先复制 .bak 再写`（无命名规则）

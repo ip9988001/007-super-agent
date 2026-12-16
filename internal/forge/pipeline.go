@@ -1,6 +1,7 @@
 package forge
 
 import (
+	"007-super-agent/internal/prompt"
 	"context"
 	"encoding/json"
 	"errors"
@@ -31,10 +32,10 @@ var ErrBudgetPaused = errors.New("forge: 当日进化预算已用完，暂停至
 
 // Pipeline 是锻造流水线（规格 §4–§8）。
 type Pipeline struct {
-	Store  *Store
-	Reg    *registry.Registry
-	Led    *ledger.Ledger
-	Ret    *retrieval.Client
+	Store *Store
+	Reg   *registry.Registry
+	Led   *ledger.Ledger
+	Ret   *retrieval.Client
 	Model ModelCall
 	Run   Runner
 
@@ -125,7 +126,7 @@ func isTransientModelErr(err error) bool {
 
 // localCheck 是第零层（规格 §2A.1）：本机注册表 + 已隔离记录强制全查。
 // 2026-11-19 修正：判定改模型驱动——关键词重叠只做粗筛召回 top 5
-//（不做决定），把缺口 + 候选喂给模型判 hit/coverage；覆盖 ≥80%
+// （不做决定），把缺口 + 候选喂给模型判 hit/coverage；覆盖 ≥80%
 // 才算命中，不确定的一律算没命中。模型不可用/解析失败时默认没命中，
 // 绝不误命中（宁可多搜一次，也不错杀一个缺口）；预算耗尽时返回
 // ErrBudgetPaused 向上传。命中与未命中都写摘要进检索留痕。
@@ -182,7 +183,7 @@ func (p *Pipeline) localCheck(ctx context.Context, taskID, taskText string) (boo
 	for i, c := range cands {
 		fmt.Fprintf(&tail, "%d. %s：%s（关键词重叠 %d 个）\n", i+1, c.id, c.desc, c.hit)
 	}
-	reply, err := p.callModel(ctx, taskID, layer0PromptHead, tail.String())
+	reply, err := p.callModel(ctx, taskID, prompt.Get("15_forge_layer0"), tail.String())
 	if err != nil {
 		if errors.Is(err, ErrBudgetPaused) {
 			return false, "第零层模型判定遇预算耗尽", err
@@ -202,7 +203,7 @@ func (p *Pipeline) localCheck(ctx context.Context, taskID, taskText string) (boo
 
 // genQueries 让模型写检索查询词（聚焦 + 放宽各一条）。
 func (p *Pipeline) genQueries(ctx context.Context, taskID, taskText string) (string, string, error) {
-	reply, err := p.callModel(ctx, taskID, queryPromptHead, "缺口："+taskText)
+	reply, err := p.callModel(ctx, taskID, prompt.Get("13_forge_query"), "缺口："+taskText)
 	if err != nil {
 		return "", "", err
 	}
@@ -215,7 +216,7 @@ func (p *Pipeline) genQueries(ctx context.Context, taskID, taskText string) (str
 
 // rewriteQuery 让模型在 0 结果时重写查询。
 func (p *Pipeline) rewriteQuery(ctx context.Context, taskID, taskText, prior string) (string, error) {
-	reply, err := p.callModel(ctx, taskID, rewritePromptHead, "缺口："+taskText+"\n已搜情况："+prior)
+	reply, err := p.callModel(ctx, taskID, prompt.Get("14_forge_query_rewrite"), "缺口："+taskText+"\n已搜情况："+prior)
 	if err != nil {
 		return "", err
 	}
@@ -224,7 +225,7 @@ func (p *Pipeline) rewriteQuery(ctx context.Context, taskID, taskText, prior str
 
 // judgeCoverage 让模型判单个候选的覆盖度（R4）。
 func (p *Pipeline) judgeCoverage(ctx context.Context, taskID, taskText, candidate string) (int, string, error) {
-	reply, err := p.callModel(ctx, taskID, coveragePromptHead, "缺口："+taskText+"\n候选："+candidate)
+	reply, err := p.callModel(ctx, taskID, prompt.Get("16_forge_coverage"), "缺口："+taskText+"\n候选："+candidate)
 	if err != nil {
 		return 0, "", err
 	}
@@ -426,7 +427,7 @@ func (p *Pipeline) triage(ctx context.Context, taskID string, gap Gap, tr *retri
 		fmt.Fprintf(&b, "候选 %d：%s（运行需求 %s）stars=%d 许可=%s 最后提交=%s 安全标记=%s 红线=%v\n",
 			i+1, c.FullName, c.RuntimeNeed, c.Stars, c.License, c.LastCommit, c.SecurityFlag, c.RedLines)
 	}
-	reply, err := p.callModel(ctx, taskID, triagePromptHead, b.String())
+	reply, err := p.callModel(ctx, taskID, prompt.Get("17_forge_triage"), b.String())
 	if err != nil {
 		return nil, err
 	}
@@ -451,7 +452,7 @@ func (p *Pipeline) selfBuild(ctx context.Context, taskID string, gap Gap, tr *re
 		fmt.Fprintf(&tail, "注意：检索给出了推荐候选 %s，但分流判自造。缺口分析里必须逐候选列覆盖矩阵（候选、覆盖率%%、缺失能力清单、预估胶水行数、为何不采用），否则按误分流处理。\n", tr.Recommended)
 	}
 	fmt.Fprintf(&tail, "补充要求：JSON 里再加两个字段——category（9 大类之一：fetch/code/seo/design/security/runtime/media/ops/memory）与 subcategory（该大类的子类，见注册表 v1.7）；name 用英文 kebab-case。\n")
-	reply, err := p.callModel(ctx, taskID, blueprintPromptHead, tail.String())
+	reply, err := p.callModel(ctx, taskID, prompt.Get("12_forge_blueprint"), tail.String())
 	if err != nil {
 		_ = p.Store.UpdateGapStatus(gap.GapID, "pending")
 		return err
@@ -507,6 +508,7 @@ func (p *Pipeline) selfBuild(ctx context.Context, taskID string, gap Gap, tr *re
 	entry := registry.Entry{
 		ToolID:         "forge-" + bp.Name,
 		OneLiner:       bp.Description,
+		WhenToUse:      extra.WhenToUse,
 		EntryPoint:     scriptPath,
 		CallType:       "cli",
 		OutputContract: "stdout 输出处理结果，exit 0 为成功，非 0 为失败",
@@ -547,6 +549,7 @@ func (p *Pipeline) parseAndWriteBlueprint(reply string, gap Gap, tr *retrieval.T
 type blueprintExtra struct {
 	Category    string `json:"category"`
 	Subcategory string `json:"subcategory"`
+	WhenToUse   string `json:"when_to_use"`
 }
 
 // runTestsWithFix 跑测试；不过时把失败结果喂给模型诊断修复
@@ -569,7 +572,7 @@ func (p *Pipeline) runTestsWithFix(ctx context.Context, taskID string, gap Gap, 
 			fmt.Fprintf(&b, "staging 现有文件：%s\n", strings.Join(names, ", "))
 		}
 		fmt.Fprintf(&b, "测试失败结果：\n%s\n", resultMD)
-		reply, merr := p.callModel(ctx, taskID, fixPromptHead, b.String())
+		reply, merr := p.callModel(ctx, taskID, prompt.Get("19_forge_fix"), b.String())
 		if merr != nil {
 			return resultMD, verdicts, merr
 		}
@@ -631,7 +634,7 @@ func (p *Pipeline) genTests(ctx context.Context, taskID string, gap Gap, toolNam
 	if replay != "" {
 		fmt.Fprintf(&b, "真实历史失败输入（必须回放其中至少 1 条）：%s\n", replay)
 	}
-	reply, err := p.callModel(ctx, taskID, testsPromptHead, b.String())
+	reply, err := p.callModel(ctx, taskID, prompt.Get("18_forge_tests"), b.String())
 	if err != nil {
 		return nil, err
 	}
@@ -742,7 +745,7 @@ func (p *Pipeline) runTests(ctx context.Context, taskID string, gap Gap, stageDi
 }
 
 // testVerdict 是一条 staging 测试用例的逐条核验结果
-//（完整 stdout 全文在 test-result.md 里）。
+// （完整 stdout 全文在 test-result.md 里）。
 type testVerdict struct {
 	Name       string
 	ExitCode   int

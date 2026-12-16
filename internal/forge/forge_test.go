@@ -270,13 +270,18 @@ func TestBlueprintParseAndRender(t *testing.T) {
 }
 
 func TestTriageHardRuleOverride(t *testing.T) {
-	// 模型判了 adopt 但覆盖只有 60% → 强制改判自造。
-	d, err := ParseTriageDecision(`{"branch":"adopt","candidate":"acme/md2html","coverage":60,"reason":"looks fine","wrapper_lines":10,"license_tier":"permissive"}`)
+	// 模型判了 adopt 但覆盖只有 59% → 强制改判自造（门槛 2026-12-07 降到 60）。
+	d, err := ParseTriageDecision(`{"branch":"adopt","candidate":"acme/md2html","coverage":59,"reason":"looks fine","wrapper_lines":10,"license_tier":"permissive"}`)
 	if err != nil {
 		t.Fatalf("ParseTriageDecision: %v", err)
 	}
 	if d.Branch != "self_build" {
-		t.Fatalf("硬规则兜底失效：覆盖 60%% 仍判 %s", d.Branch)
+		t.Fatalf("硬规则兜底失效：覆盖 59%% 仍判 %s", d.Branch)
+	}
+	// 边界：正好 60% 不再改判（新门槛是「<60 才改判」）。
+	d, err = ParseTriageDecision(`{"branch":"adopt","candidate":"acme/md2html","coverage":60,"reason":"borderline","wrapper_lines":10,"license_tier":"permissive"}`)
+	if err != nil || d.Branch != "adopt" {
+		t.Fatalf("覆盖 60%% 应保留 adopt：%v %+v", err, d)
 	}
 	// 胶水 >100 行同样改判。
 	d, err = ParseTriageDecision(`{"branch":"wrap","candidate":"acme/md2html","coverage":95,"reason":"wrap it","wrapper_lines":150,"license_tier":"permissive"}`)

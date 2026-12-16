@@ -541,3 +541,86 @@ func TestSessionStore_RoundsConcurrentNoDeadlock(t *testing.T) {
 		t.Fatal("Rounds 并发 30 秒未完成，可能死锁")
 	}
 }
+
+// TestSessionStore_DeleteRemovesStateAndHistory：Delete 必须把 state 条目、
+// 当前段与翻新前各段历史文件都删掉，其他会话不受影响，且重启后不复活。
+func TestSessionStore_DeleteRemovesStateAndHistory(t *testing.T) {
+	dir := t.TempDir()
+	s := NewSessionStore(dir)
+	key := "ui-del-test"
+	oldID := s.Ensure(key)
+	if err := s.RecordRound(key, SessionRound{TaskID: "t1", TaskText: "第一轮", Reply: "好", Status: "done"}); err != nil {
+		t.Fatalf("RecordRound: %v", err)
+	}
+	newID := NewSessionID()
+	if err := s.Rollover(key, newID, "摘要", "LLM 摘要", 100); err != nil {
+		t.Fatalf("Rollover: %v", err)
+	}
+	if err := s.RecordRound(key, SessionRound{TaskID: "t2", TaskText: "第二轮", Reply: "好", Status: "done"}); err != nil {
+		t.Fatalf("RecordRound: %v", err)
+	}
+	otherKey := "ui-keep-test"
+	otherID := s.Ensure(otherKey)
+	if err := s.RecordRound(otherKey, SessionRound{TaskID: "o1", TaskText: "别的", Reply: "在", Status: "done"}); err != nil {
+		t.Fatalf("RecordRound other: %v", err)
+	}
+	backup := filepath.Join(dir, SessionStateFile+".bak.20260101T000000Z-test")
+	raw := map[string]*SessionState{key: s.Snapshot(key), otherKey: s.Snapshot(otherKey)}
+	if b, err := json.Marshal(raw); err == nil {
+		if err := os.WriteFile(backup, b, 0o600); err != nil {
+			t.Fatalf("写备份: %v", err)
+		}
+	}
+
+	if err := s.Delete(key); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if s.Snapshot(key) != nil {
+		t.Fatalf("内存里仍残留已删会话")
+	}
+	for _, id := range []string{oldID, newID} {
+		if _, err := os.Stat(s.HistoryPath(id)); !os.IsNotExist(err) {
+			t.Fatalf("历史文件没删: %s", s.HistoryPath(id))
+		}
+	}
+	if s.Snapshot(otherKey) == nil {
+		t.Fatalf("别的会话被误删")
+	}
+	if _, err := os.Stat(s.HistoryPath(otherID)); err != nil {
+		t.Fatalf("别的会话历史文件被误删: %v", err)
+	}
+	s2 := NewSessionStore(dir)
+	if s2.Snapshot(key) != nil {
+		t.Fatalf("重新加载后已删会话复活")
+	}
+	if b, err := os.ReadFile(backup); err == nil {
+		var m map[string]*SessionState
+		if json.Unmarshal(b, &m) == nil {
+			if _, ok := m[key]; ok {
+				t.Fatalf("备份里仍残留已删 key")
+			}
+		}
+	}
+	if err := s.Delete(key); err == nil {
+		t.Fatalf("重复删除应报错")
+	}
+}
+
+// TestSessionStore_DeleteRefusesRunningKey：同一 key 正被任务锁住时拒绝删除。
+func TestSessionStore_DeleteRefusesRunningKey(t *testing.T) {
+	dir := t.TempDir()
+	s := NewSessionStore(dir)
+	key := "ui-running-test"
+	s.Ensure(key)
+	if err := s.RecordRound(key, SessionRound{TaskID: "t", TaskText: "跑", Status: "done"}); err != nil {
+		t.Fatalf("RecordRound: %v", err)
+	}
+	s.LockKey(key)
+	defer s.UnlockKey(key)
+	if err := s.Delete(key); err == nil {
+		t.Fatalf("会话被锁住时 Delete 应拒绝")
+	}
+	if s.Snapshot(key) == nil {
+		t.Fatalf("拒绝删除后 state 应保留")
+	}
+}

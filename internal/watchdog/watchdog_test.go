@@ -57,8 +57,8 @@ func fixtureRegistry(t *testing.T) string {
 	if err := os.MkdirAll(l3dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	full := "# t\n\n## SOP\n- 输入：x\n- 步骤：y\n- 验收：z\n"
-	noSOP := "# t\n\n## SOP\n- 输入：x\n- 步骤：y\n"
+	full := "# t\n\n## 一句话\nx\n\n## 何时用\ny\n\n## 怎么调\nz\n\n## 来源\ns\n\n## 验收\nq\n"
+	noSOP := "# t\n\n## 一句话\nx\n\n## 何时用\ny\n\n## 怎么调\nz\n"
 	for id, content := range map[string]string{
 		"cap-good": full, "cap-bad-probe": full, "cap-bad-sop": noSOP, "cap-off": full,
 	} {
@@ -537,7 +537,7 @@ func fixtureRegistryManyBroken(t *testing.T, nBroken int) (string, []string) {
 	if err := os.MkdirAll(l3dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	full := "# t\n\n## SOP\n- 输入：x\n- 步骤：y\n- 验收：z\n"
+	full := "# t\n\n## 一句话\nx\n\n## 何时用\ny\n\n## 怎么调\nz\n\n## 来源\ns\n\n## 验收\nq\n"
 	ids := append([]string{"cap-good"}, badIDs...)
 	for _, id := range ids {
 		if err := os.WriteFile(filepath.Join(l3dir, id+".md"), []byte(full), 0o600); err != nil {

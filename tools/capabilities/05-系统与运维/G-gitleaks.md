@@ -1,9 +1,12 @@
+> 路径校准 2026-12-04：本文里的路径已按 007 本机（/root/super-agent-007）改过；标注 ⟨本机无: …⟩ 的是三号专有、本机没有的组件。
+> 「实际效果／坑」段落里的进程名、行号、耗时来自三号实测，**尚未在 007 重测**，引用时以本机实跑为准。
+
 # gitleaks 8.30.1
 
 > **一句话**：密钥/凭据硬编码扫描器（正则 + 熵），单二进制，离线即可跑。
 
 ## 实际效果（实测）
-- `gitleaks version` = `8.30.1`；路径 `/data/tools/bin/gitleaks`（`/usr/local/bin` 软链）。
+- `gitleaks version` = `8.30.1`；路径 `/usr/local/bin`（`/usr/local/bin` 软链）。
 - 造了一个假 `ghp_` PAT 放进 `k.env`，`gitleaks dir . -v` 命中：
   `RuleID: github-pat · Entropy: 4.803 · File: k.env · Line: 2`。
 - **有泄漏时退出码 1**，干净时 0（适合直接挂 CI/脚本 `if`）。

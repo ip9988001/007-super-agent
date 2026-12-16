@@ -1,6 +1,9 @@
+> 路径校准 2026-12-04：本文里的路径已按 007 本机（/root/super-agent-007）改过；标注 ⟨本机无: …⟩ 的是三号专有、本机没有的组件。
+> 「实际效果／坑」段落里的进程名、行号、耗时来自三号实测，**尚未在 007 重测**，引用时以本机实跑为准。
+
 # 记忆分层目录（L1 / L3 / wiki / candidates）
 
-> **一句话**：记忆全在 `/root/.pi/agent/memory/`（`/data/pi-home/agent` 是同一份的另一挂载点），按「碎片 → 候选 → 长期 → 结构化」四层落盘。
+> **一句话**：记忆全在 `/root/.pi/agent/memory/`（`/root/super-agent-007/data` 是同一份的另一挂载点），按「碎片 → 候选 → 长期 → 结构化」四层落盘。
 
 ## 实际效果（实测，`du -sh`）
 | 目录 | 体量 | 装什么 | 实测条数 |
@@ -29,5 +32,5 @@ cat /root/.pi/agent/memory/wiki/index.md # wiki 目录页（自动维护）
 - **向量库是空的**：`system/vector_db/index.json` = `{"items": []}` → 语义检索没有底料（见 `R-recall-memory.md`）。
 - `candidates/agent/` 有 16 条但 `wiki_candidates/pending/` 只 2 条 —— **两条写入路径不互通**，别以为候选池只有一个。
 - `archive/` 吃掉 424K（占记忆总量一半多），其余 8 个目录基本是空壳（各 4K）。
-- 路径两处都有（`/root/.pi/agent/memory` 与 `/data/pi-home/agent/memory`）——**同一份持久卷的两个视角**，不要在两边各写一份。
+- 路径两处都有（`/root/.pi/agent/memory` 与 `/root/super-agent-007/data/memory`）——**同一份持久卷的两个视角**，不要在两边各写一份。
 - 记忆**没有版本/备份**：`wiki/log.md` 只有 99 字节，误删不可恢复。

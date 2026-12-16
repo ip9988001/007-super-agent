@@ -1,3 +1,6 @@
+> 路径校准 2026-12-04：本文里的路径已按 007 本机（/root/super-agent-007）改过；标注 ⟨本机无: …⟩ 的是三号专有、本机没有的组件。
+> 「实际效果／坑」段落里的进程名、行号、耗时来自三号实测，**尚未在 007 重测**，引用时以本机实跑为准。
+
 # content 三件套
 ## 一句话
 claude-seo 里三个纯文本内容工具（吃 txt/md/html，支持 stdin 与 `--json`）：`content_quality.py` 出 0–100 质量分 · `content_humanize.py` 去 AI 腔 · `content_verify.py` 查主张与引用缺口。
@@ -14,8 +17,8 @@ claude-seo 里三个纯文本内容工具（吃 txt/md/html，支持 stdin 与 `
 
 ## 怎么调
 ```bash
-export CLAUDE_SEO_DATA_DIR=/data/state/claude-seo      # 不设会 Runtime not ready
-cd /data/workspace/seo-toolkit/claude-seo
+export CLAUDE_SEO_DATA_DIR=/root/super-agent-007/tools/seo-toolkit/claude-seo-data      # 不设会 Runtime not ready
+cd /root/super-agent-007/tools/seo-toolkit/claude-seo
 python3 scripts/runtime.py run content_quality.py draft.md                # 人读版
 python3 scripts/runtime.py run content_quality.py draft.md --json --threshold 70
 python3 scripts/runtime.py run content_humanize.py draft.md -o clean.md   # 去 AI 腔，不覆盖原文件

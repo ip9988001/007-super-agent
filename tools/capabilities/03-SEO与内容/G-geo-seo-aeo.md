@@ -1,3 +1,6 @@
+> 路径校准 2026-12-04：本文里的路径已按 007 本机（/root/super-agent-007）改过；标注 ⟨本机无: …⟩ 的是三号专有、本机没有的组件。
+> 「实际效果／坑」段落里的进程名、行号、耗时来自三号实测，**尚未在 007 重测**，引用时以本机实跑为准。
+
 # geo audit.py
 ## 一句话
 纯标准库的确定性 SEO/GEO/AEO 体检器：抓一页 → 输出 JSON 事实（布尔+计数，不含总分），零依赖、秒级、可复现。
@@ -12,7 +15,7 @@
 
 ## 怎么调
 ```bash
-cd /data/workspace/seo-toolkit/geo-seo-aeo-skill
+cd /root/super-agent-007/tools/seo-toolkit/geo-seo-aeo-skill
 python3 scripts/audit.py https://target/page                          # 直连（压缩站点会失真，见坑）
 curl -sS --compressed -A "Mozilla/5.0" <url> -o /tmp/p.html           # 唯一可靠姿势：先落地
 python3 scripts/audit.py --file /tmp/p.html --base-url https://target

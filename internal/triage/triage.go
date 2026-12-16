@@ -21,6 +21,7 @@
 package triage
 
 import (
+	"007-super-agent/internal/prompt"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -162,18 +163,11 @@ func matchPrefix(text, prefix string) bool {
 	return unicode.IsSpace(r) || r >= 0x80
 }
 
-// triagePromptHead 是冻结的分诊提示词头：短、固定、只要求一行 JSON。
+// prompt.Get("03_triage") 是冻结的分诊提示词头：短、固定、只要求一行 JSON。
 // 生产调用时由调用方在前面再拼常驻 L1（一级索引已在上下文里，不在这里重复）。
 // 主循环：三选一改为四选一，新增 AGENT——需要多个工具按顺序分步完成，
 // 或一个工具一次做不完、必须拆成多步的任务（先做 A、再做 B、最后汇总）。
 // AGENT 只定去向，不挑具体工具，主循环逐轮决定调哪个；单步路径行为不变。
-const triagePromptHead = `你是 007 超级 Agent 的分诊器。只按下面三选一判，不解释、不多说。
-DIRECT：不用任何工具，凭已有知识直接答（闲聊、常识、判断、解释）。
-TOOL：必须动工具（取数、跑代码、动文件、出成品）才能做，且一步就能做完。
-AGENT：需要多个工具按顺序分步完成，或一个工具一次做不完、必须拆成多步的任务（先做 A、再做 B、最后汇总）。
-只回一行 JSON，不许加别的内容：{"route":"DIRECT|TOOL|AGENT","tool_id":"...","reason":"..."}
-TOOL 时 tool_id 必填且必须是总账里真实存在的工具；DIRECT/AGENT 时 tool_id 留空。
-`
 
 // CompactToolList 生成紧凑工具清单：每条一行「tool_id: 一句话」。
 // 只列可执行的工具（cli/service；doc/sop/tool/mcp/data 是知识条目，
@@ -225,7 +219,7 @@ func truncateRunes(s string, n int) string {
 // 提示词头 + 可用工具清单。清单放冻结区，不放每次变的用户区，
 // 跨调用内容固定才能命中缓存。candidates 非空时只列候选集。
 func BuildTriageFrozen(reg *registry.Registry, candidates []string) string {
-	return triagePromptHead +
+	return prompt.Get("03_triage") +
 		"可用工具清单（只许从中挑 tool_id，清单外的一律非法；没有合适的工具就回 DIRECT，不要编 tool_id）：\n" +
 		CompactToolList(reg, candidates)
 }
@@ -409,4 +403,98 @@ func recordMetric(led *ledger.Ledger, in Input, d Decision, tokIn, tokOut int64)
 	if err != nil {
 		log.Printf("triage: record metric failed: %v", err)
 	}
+}
+
+// ---- 第二期 P0：确定性前缀直出（0 token） ----
+
+// tier0DirectPrefixes 是「前缀直出白名单」：只放实测能在本机裸跑、
+// 且语义就等於该前缀的工具。
+//
+// 为什么不用 Tier0 直接判定：Tier0 判「唯一」只看 available，而
+// /graph 命中 2 条（cap-code-codegraph 是 cli、ext-codegraph 是 tool 型）、
+// /ui 命中 4 条（3 条 sop + 1 条 cli）。直接接会把 /ui 错配到
+// cap-design-impeccable（那是设计反模式检测 CLI，不是「看看 UI」）。
+// 这里改用「可执行候选恰好 1 条」+ 白名单值双重确认。
+//
+// /audit 也进白名单，但它在本机是「降级跑」：本地规则快照缺失时
+// （LOCAL_RULES_MISSING）会回落外网 semgrep registry（实测 6s、exit 0），
+// 断网即失败。实测证据：走主循环的 /audit 烧 261,146 token（¥0.124），
+// 直出 0 token——差距太大，默认开，由 daemon 侧的 TIER0_AUDIT=off 单独关。
+var tier0DirectPrefixes = map[string]string{
+	"/rea":   "cap-code-rea",
+	"/graph": "cap-code-codegraph",
+	"/audit": "cap-code-run-audit",
+}
+
+// Tier0Direct 判一条文本能不能直接裸跑：命中返回前缀、工具 ID 与待切词的
+// 剩余参数；任一条件不满足都返回 ok=false，调用方必须回落主循环。
+//
+// 五道闸门：
+//  1. trim 后以 "/" 开头；
+//  2. matchPrefix 命中白名单前缀（前缀后须空白/结尾/中文）；
+//  3. 该前缀名下的「可执行」候选恰好 1 条，且等于白名单值；
+//  4. 剩余部分非空、全 ASCII、切词后不超过 32 个——中文是自然语言，
+//     当 argv 传给工具只会得到一条「COMMAND_NOT_FOUND 却 exit 0」的假成功；
+//  5. 其余校验（探针、L1/L2/L3）交给调用方走 ResolveTool，不在这里重复。
+func Tier0Direct(reg *registry.Registry, text string) (prefix, toolID, rest string, ok bool) {
+	if reg == nil {
+		return "", "", "", false
+	}
+	text = strings.TrimSpace(text)
+	if !strings.HasPrefix(text, "/") {
+		return "", "", "", false
+	}
+	for p, want := range tier0DirectPrefixes {
+		if !matchPrefix(text, p) {
+			continue
+		}
+		cands := executableCandidates(reg, p)
+		if len(cands) != 1 || cands[0] != want {
+			return "", "", "", false
+		}
+		r := strings.TrimSpace(text[len(p):])
+		if !argvShaped(r) {
+			return "", "", "", false
+		}
+		return p, want, r, true
+	}
+	return "", "", "", false
+}
+
+// executableCandidates 取某前缀名下全部「在册可用且可执行」的工具 ID。
+func executableCandidates(reg *registry.Registry, prefix string) []string {
+	var out []string
+	for _, cat := range registry.Categories() {
+		for _, e := range reg.EntriesByCategory(cat) {
+			if e.TriggerPrefix == prefix && e.Available && e.Executable() {
+				out = append(out, e.ToolID)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// argvShaped 判剩余文本像不像一串命令行参数：非空、全 ASCII 可打印、
+// 切词后不超过 32 个。中文/全角标点一律判否（回落主循环，让模型处理）。
+func argvShaped(rest string) bool {
+	if strings.TrimSpace(rest) == "" {
+		return false
+	}
+	if len(strings.Fields(rest)) == 0 {
+		return false
+	}
+	for _, r := range rest {
+		if r < 0x20 || r > 0x7e {
+			return false
+		}
+	}
+	return len(strings.Fields(rest)) <= 32
+}
+
+// RecordDecision 把一条分诊结论写进 triage_metrics（route/tier/tool_id/
+// 延迟），token 数固定传 0：直出与直接答两条近路都不调模型，token 就是 0。
+// 记账失败只记日志，不影响任务。
+func RecordDecision(led *ledger.Ledger, in Input, d Decision) {
+	recordMetric(led, in, d, 0, 0)
 }

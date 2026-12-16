@@ -1,16 +1,19 @@
+> 路径校准 2026-12-04：本文里的路径已按 007 本机（/root/super-agent-007）改过；标注 ⟨本机无: …⟩ 的是三号专有、本机没有的组件。
+> 「实际效果／坑」段落里的进程名、行号、耗时来自三号实测，**尚未在 007 重测**，引用时以本机实跑为准。
+
 # tvly (Tavily CLI)
 ## 一句话
 Tavily 的官方命令行：search / extract / crawl / map / research 一把梭，`--json` 适合给 agent 用。
 
 ## 实际效果（实测 2026-10-26）
-- `tvly --version` → `tavily v0.1.8` ✅（在 `/data/tools/uv/bin/tvly`，不在默认 PATH，需先 export PATH）
+- `tvly --version` → `tavily v0.1.8` ✅（在 `/usr/local/bin`，不在默认 PATH，需先 export PATH）
 - `tvly --status` → `Not authenticated  Run: tvly login`
 - `tvly search "hello" --json` → ✅ **未登录也能拿到结果**（返回 wikipedia 条目 + content 摘要，说明有公共/试用额度）——但成功率和配额未保证
-- 库位：`/data/tools/uv/bin/tvly`（同目录还有 scrapling / agent-reach / playwright / bili / edge-tts）
+- 库位：`/usr/local/bin`（同目录还有 scrapling / agent-reach / playwright / bili / edge-tts）
 
 ## 怎么调
 ```bash
-export PATH=/data/tools/uv/bin:$PATH
+export PATH=/usr/local/bin:$PATH
 tvly --status                      # 看是否已登录
 tvly search "关键词" --json --max-results 10          # 结构化搜索结果（url/title/content）
 tvly search "AI" --json --topic news --time-range week --depth advanced

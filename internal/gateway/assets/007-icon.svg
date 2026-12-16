@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bgB1" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#0A1F0E"/>
+      <stop offset="1" stop-color="#04120A"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="512" height="512" rx="112" fill="url(#bgB1)"/>
+  <circle cx="256" cy="256" r="168" fill="none" stroke="#00E676" stroke-opacity="0.55" stroke-width="3"/>
+  <line x1="24" y1="256" x2="488" y2="256" stroke="#00E676" stroke-opacity="0.45" stroke-width="3"/>
+  <line x1="256" y1="24" x2="256" y2="488" stroke="#00E676" stroke-opacity="0.45" stroke-width="3"/>
+  <g stroke="#00E676" stroke-opacity="0.6" stroke-width="3">
+    <line x1="424" y1="256" x2="442" y2="256"/>
+    <line x1="402" y1="172" x2="417" y2="163"/>
+    <line x1="340" y1="111" x2="349" y2="98"/>
+    <line x1="256" y1="88" x2="256" y2="70"/>
+    <line x1="172" y1="111" x2="163" y2="98"/>
+    <line x1="111" y1="172" x2="95" y2="163"/>
+    <line x1="88" y1="256" x2="70" y2="256"/>
+    <line x1="111" y1="340" x2="95" y2="349"/>
+    <line x1="172" y1="402" x2="163" y2="415"/>
+    <line x1="256" y1="424" x2="256" y2="442"/>
+    <line x1="340" y1="402" x2="349" y2="415"/>
+    <line x1="402" y1="340" x2="417" y2="349"/>
+    <line x1="244" y1="96" x2="268" y2="96"/>
+    <line x1="244" y1="144" x2="268" y2="144"/>
+    <line x1="244" y1="368" x2="268" y2="368"/>
+    <line x1="244" y1="416" x2="268" y2="416"/>
+    <line x1="34" y1="244" x2="34" y2="268"/>
+    <line x1="478" y1="244" x2="478" y2="268"/>
+  </g>
+  <circle cx="420" cy="92" r="26" fill="#FF1744" opacity="0.25"/>
+  <circle cx="420" cy="92" r="15" fill="#FF1744"/>
+  <text x="256" y="340" font-family="Noto Sans, Arial, sans-serif" font-size="224" font-weight="900" fill="#00E676" text-anchor="middle" letter-spacing="-6">007</text>
+</svg>

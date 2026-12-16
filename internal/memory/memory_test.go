@@ -287,3 +287,53 @@ func TestRecallSemanticFailureDegradesToLexical(t *testing.T) {
 		t.Fatal("语义失败后应记下降级标记")
 	}
 }
+
+// 元数据页不许进召回：它们满篇项目名/任务名，词法命中次数天然高，
+// 实测把真正的经验页全顶掉了（lint-report / log / index）。
+func TestRecallExcludesMetaPages(t *testing.T) {
+	st := openTest(t)
+	for _, name := range []string{"log.md", "lint-report.md", "index.md"} {
+		body := "# meta\n向量测试 向量测试 向量测试 向量测试\n"
+		if err := os.WriteFile(filepath.Join(st.root, "wiki", name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.WriteWiki(WikiEntry{Kind: KindEntities, Title: "真词条", Summary: "向量测试摘要", Body: "向量测试正文"}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := st.Recall("向量测试")
+	if err != nil {
+		t.Fatalf("Recall: %v", err)
+	}
+	if len(res) == 0 || res[0].Source != "wiki/entities/真词条" {
+		t.Fatalf("经验页应排第一：%v", res)
+	}
+	for _, r := range res {
+		switch r.Source {
+		case "wiki/log", "wiki/lint-report", "wiki/index":
+			t.Fatalf("元数据页不该进召回：%s", r.Source)
+		}
+	}
+}
+
+// 语义权重必须压过词法次数：词法命中 5 次的页 vs 只命中 1 次但语义 0.95 的页，
+// 后者应排第一（否则 lint-report 这类满篇关键词的页永远赢）。
+func TestRecallSemanticOutweighsLexical(t *testing.T) {
+	st := openTest(t)
+	if err := st.WriteWiki(WikiEntry{Kind: KindConcepts, Title: "词法页", Summary: "语义权重 语义权重", Body: "语义权重 语义权重 语义权重"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.WriteWiki(WikiEntry{Kind: KindConcepts, Title: "语义页", Summary: "语义权重", Body: "语义权重"}); err != nil {
+		t.Fatal(err)
+	}
+	st.WithSemantic(func(q string) ([]Result, error) {
+		return []Result{{Source: "wiki/concepts/语义页", Text: "语义命中", Score: 95}}, nil
+	})
+	res, err := st.Recall("语义权重")
+	if err != nil {
+		t.Fatalf("Recall: %v", err)
+	}
+	if len(res) < 2 || res[0].Source != "wiki/concepts/语义页" {
+		t.Fatalf("语义命中页应排第一：%v", res)
+	}
+}

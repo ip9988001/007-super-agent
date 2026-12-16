@@ -41,8 +41,11 @@ func TestHandleInnerToolRunsAgent(t *testing.T) {
 	if fc.calls != 2 {
 		t.Fatalf("主循环应恰好调 2 次（1 轮工具 + 1 轮回答），实为 %d", fc.calls)
 	}
-	if len(fc.tails) == 0 || !strings.Contains(fc.tails[0], "/rea 逆向这个二进制") {
-		t.Fatalf("Run 收到的任务文本应是原话，实为 %q", fc.tails)
+	// 任务文本必须原样到达 Run，但允许过 REWRITE=auto 的机械改写：
+	// 第一期加的机械映射会把「逆向」改成「逆向工程分析」，所以只断言
+	// 前缀 /rea 与尾部词还在，不逐字比对整句（那会把改写机制判成回归）。
+	if len(fc.tails) == 0 || !strings.Contains(fc.tails[0], "/rea ") || !strings.Contains(fc.tails[0], "这个二进制") {
+		t.Fatalf("Run 收到的任务文本应是原话（允许机械改写），实为 %q", fc.tails)
 	}
 	if len(fc.tails) < 2 || !strings.Contains(fc.tails[1], "工具不可用") {
 		t.Fatalf("第二轮尾巴里应有上一轮的 resolve_error（工具不可用），实为 %q", fc.tails)

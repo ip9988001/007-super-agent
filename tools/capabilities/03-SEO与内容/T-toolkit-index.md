@@ -1,6 +1,9 @@
+> 路径校准 2026-12-04：本文里的路径已按 007 本机（/root/super-agent-007）改过；标注 ⟨本机无: …⟩ 的是三号专有、本机没有的组件。
+> 「实际效果／坑」段落里的进程名、行号、耗时来自三号实测，**尚未在 007 重测**，引用时以本机实跑为准。
+
 # TOOLKIT-INDEX.md
 ## 一句话
-`/data/workspace/seo-toolkit/TOOLKIT-INDEX.md`（85 行）是整条 seo 工具链的唯一路由表；`/seo` 路由每次都把它的前 140 行塞进 prompt。它是事实来源，但有几处已过期。
+`/root/super-agent-007/tools/seo-toolkit/TOOLKIT-INDEX.md`（85 行）是整条 seo 工具链的唯一路由表；`/seo` 路由每次都把它的前 140 行塞进 prompt。它是事实来源，但有几处已过期。
 
 ## 实际效果（逐条核对 2026-10-26）
 | 索引声明 | 核对结果 | 结论 |
@@ -18,13 +21,13 @@
 
 ## 怎么调
 ```bash
-sed -n '1,140p' /data/workspace/seo-toolkit/TOOLKIT-INDEX.md   # 85 行，一次读完正好
-grep -n "seo-geo\|seo-technical" /data/workspace/seo-toolkit/TOOLKIT-INDEX.md  # 找 skill 的 SKILL.md 路径
+sed -n '1,140p' /root/super-agent-007/tools/seo-toolkit/TOOLKIT-INDEX.md   # 85 行，一次读完正好
+grep -n "seo-geo\|seo-technical" /root/super-agent-007/tools/seo-toolkit/TOOLKIT-INDEX.md  # 找 skill 的 SKILL.md 路径
 ```
 照抄入口命令前替换成可用形式（详见 `S-claude-seo.md`）：
 ```bash
-export CLAUDE_SEO_DATA_DIR=/data/state/claude-seo
-cd /data/workspace/seo-toolkit/claude-seo
+export CLAUDE_SEO_DATA_DIR=/root/super-agent-007/tools/seo-toolkit/claude-seo-data
+cd /root/super-agent-007/tools/seo-toolkit/claude-seo
 python3 scripts/runtime.py doctor        # 替代 scripts/claude-seo doctor
 python3 scripts/runtime.py run <x>.py    # 替代 scripts/claude-seo run <x>.py
 ```

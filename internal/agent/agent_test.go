@@ -692,3 +692,23 @@ func TestRunLedgerFailureCountsAsSuccess(t *testing.T) {
 		t.Fatalf("记账失败不应把成功变失败，实为 status=%s steps=%d", res.Status, res.CompletedSteps)
 	}
 }
+
+// 首轮派单硬指令的关：只有任务书真给了【方法】才加。
+// 「直接答」的闲聊任务不能被逼着派工具（2026-12-04 破甲 P0-1）。
+func TestHasToolMethod(t *testing.T) {
+	cases := []struct {
+		name string
+		text string
+		want bool
+	}{
+		{"有方法", "【任务书】\n任务：X\n【方法】\n直接调 cap-code-rea（不要 expand）\n【原话】\nX", true},
+		{"方法写直接答", "【任务书】\n任务：你好\n【方法】\n直接答\n【原话】\n你好", false},
+		{"没有方法段", "【任务书】\n任务：X\n【原话】\nX", false},
+		{"方法为空", "【任务书】\n【方法】\n\n【原话】\nX", false},
+	}
+	for _, c := range cases {
+		if got := hasToolMethod(c.text); got != c.want {
+			t.Errorf("%s: hasToolMethod=%v want %v", c.name, got, c.want)
+		}
+	}
+}

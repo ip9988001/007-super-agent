@@ -1,6 +1,7 @@
 #!/bin/bash
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # 能力全集穷举扫描：不靠回忆，只看文件系统
-CAP=/data/workspace/CAPABILITIES
+CAP="$ROOT/tools/capabilities"
 LISTED=""
 # 已收录的命令名（从所有 md 里抽文件名和反引号命令）
 KNOWN=$(cat "$CAP"/*/*.md 2>/dev/null | grep -oE '^[a-z0-9_-]+$|`[a-z0-9_-]+' | tr -d '`' | sort -u)
@@ -19,7 +20,7 @@ cand() {  # $1=来源标签
 {
   cand "local" /usr/local/bin/*
   cand "rootbin" /root/.local/bin/*
-  for d in /data/tools/*/bin; do [ -d "$d" ] && cand "tools" "$d"/*; done
+  for d in /data/tools/*/bin "$ROOT"/tools/*/bin; do [ -d "$d" ] && cand "tools" "$d"/*; done
   [ "${SCAN_USRBIN:-0}" = "1" ] && cand "usrbin" /usr/bin/*   # SCAN_USRBIN=1 才扫系统包（噪声大）
 } | sort -u > /tmp/cand.txt
 

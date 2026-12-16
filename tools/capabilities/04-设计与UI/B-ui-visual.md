@@ -1,21 +1,24 @@
+> 路径校准 2026-12-04：本文里的路径已按 007 本机（/root/super-agent-007）改过；标注 ⟨本机无: …⟩ 的是三号专有、本机没有的组件。
+> 「实际效果／坑」段落里的进程名、行号、耗时来自三号实测，**尚未在 007 重测**，引用时以本机实跑为准。
+
 # 截图 / 视觉回归（UI 侧调用姿势）
 ## 一句话
 设计体检之外想"用眼睛验"时，两条现成通道：`chrome-nosandbox --screenshot`（一次成型 0.8s）和 Playwright（多视口 / 全页 / 回归比对）；**浏览器栈本体不在这里讲**，实现细节全在 `01-取数与抓取/B-browser-stack.md`。
 
 ## 实际效果（实测 2026-10-26）
-- `/data/bin/chrome-nosandbox --headless=new --hide-scrollbars --window-size=1280,800 --screenshot=/tmp/shot.png https://example.com` → 0.76s，75KB PNG（stderr 刷 DBus/NetworkManager 报错，**无害**）
-- Playwright（`PLAYWRIGHT_BROWSERS_PATH=/data/cache/ms-playwright` + `/data/tools/uv/tools/playwright/bin/python`）→ 390x844 + `full_page=True`，0.77s，59KB
+- `/root/super-agent-007/tools/scripts/chrome-with-nosandbox --headless=new --hide-scrollbars --window-size=1280,800 --screenshot=/tmp/shot.png https://example.com` → 0.76s，75KB PNG（stderr 刷 DBus/NetworkManager 报错，**无害**）
+- Playwright（`PLAYWRIGHT_BROWSERS_PATH=/root/.cache/ms-playwright` + `/usr/local/bin/playwright`）→ 390x844 + `full_page=True`，0.77s，59KB
 - 与体检联动：example.com 桌面 1280x800 detect 出 2 条（`straggler`），390x844 出 0 条 → **截图视口必须和 detect 视口对齐**，否则"看着没问题"和"报了问题"永远对不上
 
 ## 怎么调
 ```bash
 # ① 最省事：一屏截图（不写脚本）
-/data/bin/chrome-nosandbox --headless=new --hide-scrollbars \
+/root/super-agent-007/tools/scripts/chrome-with-nosandbox --headless=new --hide-scrollbars \
   --window-size=1280,800 --screenshot=/tmp/shot.png "https://target"
 
 # ② 多视口 / 全页（Playwright，必须指定内核路径）
-export PLAYWRIGHT_BROWSERS_PATH=/data/cache/ms-playwright
-/data/tools/uv/tools/playwright/bin/python - <<'PY'
+export PLAYWRIGHT_BROWSERS_PATH=/root/.cache/ms-playwright
+/usr/local/bin/playwright - <<'PY'
 from playwright.sync_api import sync_playwright
 with sync_playwright() as p:
     b = p.chromium.launch(args=["--no-sandbox","--disable-dev-shm-usage"])

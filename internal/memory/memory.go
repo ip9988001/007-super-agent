@@ -38,7 +38,12 @@ const (
 	MaxCarryover      = 8      // 换页摘要链只留最近 8 条
 	MaxResultRunes    = 240    // 单条检索结果上限（字符）
 	TopK              = 3      // 检索默认取前 3 条
-	L1RetentionDays   = 7      // L1 日志保留天数
+	// 混合检索的两路权重（满分 100）：词法 40、语义 60。
+	// 语义占大头是有意的：词法只看关键词命中次数，容易被「满篇项目名」的
+	// 运维页骗到；语义看的是意图。
+	lexWeight       = 40
+	semWeight       = 60
+	L1RetentionDays = 7 // L1 日志保留天数
 )
 
 // WikiKind 是 Wiki 四类之一。
@@ -80,7 +85,12 @@ type Store struct {
 	// 加降级提示。当前任务串行进 Run，并发任务之间可能串——
 	// 风险可接受（只影响一行提示的有无，不影响返回的词法结果）。
 	lastSemanticErr time.Time
+	// wikiHook 在每次 Wiki 写入成功后异步调用（main 接语义索引增量重建）。
+	wikiHook func()
 }
+
+// SetWikiHook 注入 Wiki 写入后的回调（语义索引增量重建用）。
+func (s *Store) SetWikiHook(fn func()) { s.wikiHook = fn }
 
 // LastSemanticErr 返回最近一次 Recall 语义失败的时间，未失败过返回零值。
 func (s *Store) LastSemanticErr() time.Time {
@@ -200,6 +210,10 @@ func (s *Store) WriteWiki(e WikiEntry) error {
 	if err := s.appendL1("wiki write " + string(e.Kind) + "/" + e.Title); err != nil {
 		return err
 	}
+	// 新页写完立刻触发增量索引（异步）：语义召回不必等次日精炼。
+	if s.wikiHook != nil {
+		go s.wikiHook()
+	}
 	return nil
 }
 
@@ -315,8 +329,18 @@ func contentSection(data string) string {
 	return strings.TrimSpace(b.String())
 }
 
-// Recall 混合检索：词法必查 L1、Wiki 与 L3 参考（二号记忆文件）；语义已注入时合并（同源取
-// 最高分），未注入时只用词法。结果按分数降序取前 3 条，每条 ≤240 字符。
+// isMetaSource 排除 wiki 根下的运维/索引页：它们满篇项目名与任务名，
+// 词法命中次数天然高，会把真正的经验页顶掉（实测 Top3 常是这三页）。
+func isMetaSource(rel string) bool {
+	switch rel {
+	case "wiki/index", "wiki/log", "wiki/lint-report":
+		return true
+	}
+	return false
+}
+
+// Recall 混合检索：词法必查 L1、Wiki 与 L3 参考（二号记忆文件）；语义已注入时按
+// 归一化权重合并（词法 0–40 + 语义 0–60），未注入时只用词法。结果降序取前 3 条，每条 ≤240 字符。
 func (s *Store) Recall(query string) ([]Result, error) {
 	kws := keywords(query)
 	if len(kws) == 0 {
@@ -334,6 +358,12 @@ func (s *Store) Recall(query string) ([]Result, error) {
 		if err != nil {
 			return nil
 		}
+		rel, _ := filepath.Rel(s.root, path)
+		// Wiki 源标识去掉 .md，与调用方（语义检索）用的词条路径一致，合并去重才生效。
+		rel = strings.TrimSuffix(rel, ".md")
+		if isMetaSource(rel) {
+			return nil
+		}
 		summary := ""
 		for _, line := range strings.Split(string(data), "\n") {
 			if strings.HasPrefix(line, "Summary:") {
@@ -345,9 +375,6 @@ func (s *Store) Recall(query string) ([]Result, error) {
 			summary = firstBodyText(string(data))
 		}
 		if sc := score(string(data), kws); sc > 0 {
-			rel, _ := filepath.Rel(s.root, path)
-			// Wiki 源标识去掉 .md，与调用方（语义检索）用的词条路径一致，合并去重才生效。
-			rel = strings.TrimSuffix(rel, ".md")
 			bySource[rel] = Result{Source: rel, Text: truncateRunes(summary, MaxResultRunes), Score: sc}
 		}
 		return nil
@@ -411,11 +438,37 @@ func (s *Store) Recall(query string) ([]Result, error) {
 			s.lastSemanticErr = time.Now()
 			s.mu.Unlock()
 		} else {
+			// 两路分数不是同一把尺：词法是关键词命中次数（整数），语义是
+			// 0–SemanticScoreScale 的相似度。直接比大小会让词法碾压语义，
+			// lint-report / log 这类满篇项目名的运维页因此长期霸榜（实测）。
+			// 口径：词法按本批最大命中数归一到 0–lexWeight，语义归一到
+			// 0–semWeight，同源相加。无语义时不改分，纯词法行为保持不变。
+			maxLex := 0
+			for _, r := range bySource {
+				if r.Score > maxLex {
+					maxLex = r.Score
+				}
+			}
+			for src, r := range bySource {
+				if maxLex > 0 {
+					r.Score = r.Score * lexWeight / maxLex
+				}
+				bySource[src] = r
+			}
 			for _, r := range sem {
 				r.Text = truncateRunes(r.Text, MaxResultRunes)
-				if old, ok := bySource[r.Source]; !ok || r.Score > old.Score {
-					bySource[r.Source] = r
+				sim := r.Score
+				if sim < 0 {
+					sim = 0
 				}
+				if sim > SemanticScoreScale {
+					sim = SemanticScoreScale
+				}
+				r.Score = sim * semWeight / SemanticScoreScale
+				if old, ok := bySource[r.Source]; ok {
+					r.Score += old.Score
+				}
+				bySource[r.Source] = r
 			}
 		}
 	}

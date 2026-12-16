@@ -26,9 +26,9 @@ import (
 const (
 	SemanticDefaultURL   = "http://127.0.0.1:11434"
 	SemanticDefaultModel = "qwen3-embedding:0.6b"
-	SemanticTopK         = 5     // 语义一路最多回 5 条，再与词法合并取前 3
-	SemanticMinSim       = 0.30  // 余弦相似度低于此值不回
-	SemanticScoreScale   = 100   // 相似度转整数分：Score = int(sim*100)，0–100。语义是更准的
+	SemanticTopK         = 5    // 语义一路最多回 5 条，再与词法合并取前 3
+	SemanticMinSim       = 0.30 // 余弦相似度低于此值不回
+	SemanticScoreScale   = 100  // 相似度转整数分：Score = int(sim*100)，0–100。语义是更准的
 	// 相关性信号，故意让它能压过词法命中次数（常见 10–40）：换说法
 	// 的查询（如“绕过机器人验证”）词法会错配高频词（机器人→企业微信
 	// 机器人），语义才能把真正相关的 camoufox 那条顶上来。两路同源
@@ -43,6 +43,10 @@ const QueryInstruction = "Instruct: Given a question, retrieve relevant passages
 // EmbedFunc 是向量化函数：一次可多条，返回与输入等长的向量。
 // 生产用 Ollama，测试用桩。
 type EmbedFunc func(texts []string) ([][]float32, error)
+
+// Embed 暴露原始 embedding（供其它模块复用，如拒答语义判定）。
+// 只做向量化，不碰向量库、不写文档。
+func (s *Service) Embed(texts []string) ([][]float32, error) { return s.embed(texts) }
 
 // semanticDoc 是内存中的一条向量文档。
 type semanticDoc struct {
@@ -62,6 +66,8 @@ type Service struct {
 
 	mu   sync.RWMutex
 	docs []semanticDoc
+	// rebuildMu 串行化 Rebuild：Wiki 写入钩子与精炼钩子可能同时触发。
+	rebuildMu sync.Mutex
 }
 
 // OpenSemantic 打开（不存在则创建）向量库并把全部向量读进内存。

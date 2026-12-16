@@ -33,6 +33,15 @@ import (
 // InlineThreshold 是内联执行的上限：≤30 秒等结果，>30 秒转后台协程。
 const InlineThreshold = 30 * time.Second
 
+// killGrace 是 SIGTERM 到 SIGKILL 之间的等待：够子进程收尾，又不拖慢超时返回。
+const killGrace = 200 * time.Millisecond
+
+// runMode 是当前运行档位，写入账本供审计（由主程序 SetMode 注入）。
+var runMode string
+
+// SetMode 由主程序在启动时调用。
+func SetMode(m string) { runMode = m }
+
 // MaxTimeout 是后台任务的最长存活时间：1800 秒，超了杀掉并记账。
 // 字段化是为了测试能把它调小，不用真等 1800 秒。
 var MaxTimeout = 1800 * time.Second
@@ -53,6 +62,7 @@ type Result struct {
 	ErrHead    string // 错误头 600 字（按字符截断）
 	DurationMs int64
 	Status     string // success / failure
+	Mode       string // 运行档位（记账审计用）
 	Killed     bool   // 是否被超时杀掉
 	// LedgerErr 是记账失败时的错误文本（G4-9 号）：执行结果本身不受影响，
 	// 只记不丢；为空表示记账成功或无需记账（Ledger 为 nil）。
@@ -156,6 +166,9 @@ func (e *Executor) checkEnv() error {
 // G4-9 号第 4 条（可选，顺手做）：SQLite 忙/锁错误重试一次
 // （等 100ms 再试一次），仍失败才返回错误。
 func (e *Executor) record(r *Result) error {
+	if r.Mode == "" {
+		r.Mode = runMode
+	}
 	if e.Ledger == nil {
 		return nil
 	}
@@ -169,6 +182,7 @@ func (e *Executor) record(r *Result) error {
 		ErrHead:    r.ErrHead,
 		DurationMs: r.DurationMs,
 		Status:     r.Status,
+		Mode:       r.Mode,
 	}
 	_, err := e.Ledger.RecordExecution(rec)
 	if err != nil && isLedgerBusy(err) {
@@ -276,7 +290,10 @@ func (e *Executor) runCmd(ctx context.Context, req RunRequest, cmdStr string, ti
 	if len(req.Argv) > 0 && strings.HasPrefix(req.Argv[0], "native:") {
 		return e.runNative(ctx, req, cmdStr, timeout)
 	}
-	cmd := exec.CommandContext(ctx, req.Argv[0], req.Argv[1:]...)
+	// 不用 CommandContext：它超时只杀直接子进程，孙进程（chrome/playwright、
+	// frpc、编译器等）会被留成孤儿，端口和内存在超时后继续被占。这里自己
+	// Start + Wait，超时就杀整个进程组（Setpgid 让子进程自成一组）。
+	cmd := exec.Command(req.Argv[0], req.Argv[1:]...)
 	if req.Dir != "" {
 		cmd.Dir = req.Dir
 	}
@@ -289,7 +306,31 @@ func (e *Executor) runCmd(ctx context.Context, req RunRequest, cmdStr string, ti
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	runErr := cmd.Run()
+	if serr := cmd.Start(); serr != nil {
+		r := &Result{
+			TaskID: req.TaskID, SessionID: req.SessionID, ToolID: req.ToolID, Command: cmdStr,
+			ExitCode: -1, Status: "failure", DurationMs: time.Since(start).Milliseconds(),
+			ErrHead: truncateRunes(fmt.Sprintf("executor: 启动失败: %v", serr), 600),
+		}
+		if recErr := e.record(r); recErr != nil {
+			r.LedgerErr = recErr.Error()
+			log.Printf("executor task=%s tool=%s 记账失败: %v", req.TaskID, req.ToolID, recErr)
+		}
+		return r, nil
+	}
+	waited := make(chan error, 1)
+	// WaitDelay：进程退出后若仍有子进程持有 stdout/stderr 管道（典型：命令里
+	// 用 & 起了个服务），Wait 会一直等管道 EOF。Go 1.20+ 的这个字段让 Wait
+	// 在 5s 后强制返回，避免整条任务被一个后台子进程挂死。
+	cmd.WaitDelay = 5 * time.Second
+	go func() { waited <- cmd.Wait() }()
+	var runErr error
+	select {
+	case runErr = <-waited:
+	case <-ctx.Done():
+		killProcessGroup(cmd.Process.Pid)
+		runErr = <-waited // 等它真退出，别留僵尸
+	}
 	dur := time.Since(start)
 	r := &Result{
 		TaskID: req.TaskID, SessionID: req.SessionID, ToolID: req.ToolID, Command: cmdStr,
@@ -355,4 +396,17 @@ func (e *Executor) runNative(ctx context.Context, req RunRequest, cmdStr string,
 		log.Printf("executor task=%s tool=%s 记账失败: %v", req.TaskID, req.ToolID, recErr)
 	}
 	return r, nil
+}
+
+// killProcessGroup 杀整个进程组（负 pgid）：先 SIGTERM 给一次体面退出的机会，
+// 短暂等后再 SIGKILL。主进程已经退出时 kill 返回 ESRCH，属正常，忽略。
+func killProcessGroup(pgid int) {
+	if pgid <= 0 {
+		return
+	}
+	_ = syscall.Kill(-pgid, syscall.SIGTERM)
+	time.Sleep(killGrace)
+	if err := syscall.Kill(-pgid, syscall.SIGKILL); err != nil && err != syscall.ESRCH {
+		log.Printf("executor: 杀进程组 %d 失败: %v", pgid, err)
+	}
 }

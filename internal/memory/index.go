@@ -11,7 +11,7 @@ import (
 
 // 索引重建的默认值。
 const (
-	IndexEmbedBatch   = 32   // 每批最多向量化的文档数
+	IndexEmbedBatch    = 32   // 每批最多向量化的文档数
 	IndexEmbedMaxRunes = 1500 // 单篇待向量化文本上限（字符）
 	IndexEmbedTextMax  = 1500
 )
@@ -108,6 +108,8 @@ func collectDocs(root string) ([]indexDoc, error) {
 // Rebuild 重建向量索引：只对新增/改动过的文档重新向量化（按 mtime），
 // 删除已不存在的源，写完重载内存向量表。返回本次向量化的文档数。
 func (s *Service) Rebuild(memoryRoot string) (embedded int, err error) {
+	s.rebuildMu.Lock()
+	defer s.rebuildMu.Unlock()
 	docs, err := collectDocs(memoryRoot)
 	if err != nil {
 		return 0, fmt.Errorf("semantic rebuild collect: %w", err)

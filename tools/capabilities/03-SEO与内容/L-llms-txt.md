@@ -1,3 +1,6 @@
+> 路径校准 2026-12-04：本文里的路径已按 007 本机（/root/super-agent-007）改过；标注 ⟨本机无: …⟩ 的是三号专有、本机没有的组件。
+> 「实际效果／坑」段落里的进程名、行号、耗时来自三号实测，**尚未在 007 重测**，引用时以本机实跑为准。
+
 # llms.txt
 ## 一句话
 给 LLM 读的站点摘要文件（`<domain>/llms.txt`）。容器里**没有生成器脚本**，只有模板 + 检测 + 规程；成品靠 `/seo --write` 的 prompt 让 pi 现写，或手写。
@@ -12,14 +15,14 @@
 ## 怎么调
 ```bash
 # 查别人有没有、长什么样
-python3 /data/workspace/seo-toolkit/geo-seo-aeo-skill/scripts/audit.py <url> \
+python3 /root/super-agent-007/tools/seo-toolkit/geo-seo-aeo-skill/scripts/audit.py <url> \
   | python3 -c "import json,sys;print(json.load(sys.stdin)['geo']['llms_txt'])"
 curl -sS https://target/llms.txt | head -20      # exists=true 时直接看正文
 
 # 自己写：抄模板填 5 段 → 放站点根 → 自检
-cp /data/workspace/seo-toolkit/geo-seo-aeo-skill/assets/llms-txt-template.md ./llms.txt
+cp /root/super-agent-007/tools/seo-toolkit/geo-seo-aeo-skill/assets/llms-txt-template.md ./llms.txt
 # 规程细节按需读（别全读）
-sed -n '1,80p' /data/workspace/seo-toolkit/claude-seo/skills/seo-geo/references/llmstxt-evidence.md
+sed -n '1,80p' /root/super-agent-007/tools/seo-toolkit/claude-seo/skills/seo-geo/references/llmstxt-evidence.md
 ```
 
 ## 坑

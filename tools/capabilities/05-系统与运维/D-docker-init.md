@@ -1,11 +1,14 @@
+> 路径校准 2026-12-04：本文里的路径已按 007 本机（/root/super-agent-007）改过；标注 ⟨本机无: …⟩ 的是三号专有、本机没有的组件。
+> 「实际效果／坑」段落里的进程名、行号、耗时来自三号实测，**尚未在 007 重测**，引用时以本机实跑为准。
+
 # docker-init（PID 1）
 
 > **一句话**：容器 PID 1 是 `docker-init`（tini 内核），唯一职责是收尸 + 转发信号，`--` 后面才是真正入口。
 
 ## 实际效果（实测）
-- `/proc/1/cmdline` = `/sbin/docker-init -- docker-entrypoint.sh bash /data/start.sh`。
+- `/proc/1/cmdline` = `/sbin/docker-init -- docker-entrypoint.sh bash ⟨本机无: /data/start.sh⟩`。
 - 二进制在 **`/sbin/docker-init`**（708KB；`/usr/bin/docker-init` **不存在**，别照老教程写路径）。
-- `ps -p 1 -o comm` = `docker-init`；真正的应用进程是它的孙辈 `node /data/bot-gateway.js`（PID 7）。
+- `ps -p 1 -o comm` = `docker-init`；真正的应用进程是它的孙辈 `node /root/wecom-aibot-conn/bridge.py`（PID 7）。
 - 僵尸进程会被 PID 1 回收（实测 `ps` 里偶发 `[git] <defunct>` 会自行消失）。
 
 ## 怎么调

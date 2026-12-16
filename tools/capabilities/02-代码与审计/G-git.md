@@ -1,10 +1,13 @@
+> 路径校准 2026-12-04：本文里的路径已按 007 本机（/root/super-agent-007）改过；标注 ⟨本机无: …⟩ 的是三号专有、本机没有的组件。
+> 「实际效果／坑」段落里的进程名、行号、耗时来自三号实测，**尚未在 007 重测**，引用时以本机实跑为准。
+
 # git
 ## 一句话
 git **2.39.5**，环境里唯一的 VCS；审计时主要用来查「改了什么 / 谁改的 / 哪次提交引入的」。
 
 ## 实际效果（实测 2026-10-26）
 - `git --version` → `2.39.5` ✅
-- `/data/workspace/rea`：branch `main`，remote `origin https://github.com/morluto/rea.git` ✅
+- `/usr/local/bin/rea`：branch `main`，remote `origin https://github.com/morluto/rea.git` ✅
 - `git rev-list --count HEAD` → **1**，`git log` 只有 `6381aa0 fix(ghidra): scope rejected-input diagnostics…`（单提交/浅克隆）✅
 - `git tag | wc -l` → **0**；`git describe --tags` → `fatal: No names found` ❌
 - `git status --short` → ` M package-lock.json` + `?? .codegraph/` + `?? config/` ✅

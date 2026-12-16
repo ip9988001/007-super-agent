@@ -1,9 +1,12 @@
+> 路径校准 2026-12-04：本文里的路径已按 007 本机（/root/super-agent-007）改过；标注 ⟨本机无: …⟩ 的是三号专有、本机没有的组件。
+> 「实际效果／坑」段落里的进程名、行号、耗时来自三号实测，**尚未在 007 重测**，引用时以本机实跑为准。
+
 # pip-audit 2.10.1
 
 > **一句话**：按 PyPI 漏洞库（OSV/PyPI advisory）审 Python 依赖的 CVE，官方 PyPA 出品。
 
 ## 实际效果（实测）
-- `pip-audit --version` = `pip-audit 2.10.1`；`/data/tools/bin/pip-audit`（uv 装的）。
+- `pip-audit --version` = `pip-audit 2.10.1`；`/usr/local/bin`（uv 装的）。
 - 实测 `pip-audit --desc on`（无参 = 审**当前解释器环境**）→ `No known vulnerabilities found`，退出码 0。
 - 说明：本机系统 site-packages 干净，不代表项目依赖干净 —— 项目必须显式给清单。
 

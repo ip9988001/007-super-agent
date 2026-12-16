@@ -1,4 +1,5 @@
 #!/bin/bash
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # 能力目录保鲜体检：0 token 机械比对，只输出差异
 # ★ 2026-11-16 修订：
 #   1) 第 4 节 UNLISTED 排除依赖包自带的 console script（pip/uv 装的 python 脚本不算能力工具）
@@ -6,7 +7,7 @@
 #      129 条里绝大多数是早已被后续成功覆盖的历史失败）。现在改为：
 #      · 7 天前的自动归档到 cap-errors.archive.jsonl（留证据，不算待办）
 #      · 报「近 7 天 N 条 / 去重后 M 个问题」，M 才是真正要看的数
-CAP=/data/workspace/CAPABILITIES
+CAP="$ROOT/tools/capabilities"
 STALE=${1:-7}
 echo "## 1) 命令在位（MISSING = 目录可能过期）"
 miss=0
@@ -39,8 +40,8 @@ done
 [ "$n" = 0 ] && echo "  无"
 echo
 echo "## 5) 失败回写记录（按问题指纹去重 + 7 天前自动归档）"
-EF=/data/state/link/cap-errors.jsonl
-EA=/data/state/link/cap-errors.archive.jsonl
+EF="$ROOT/data/state/cap-errors.jsonl"
+EA="$ROOT/data/state/cap-errors.archive.jsonl"
 if [ -s "$EF" ]; then
   python3 - "$EF" "$EA" "$STALE" <<'PY'
 import json, sys, os, datetime, collections, hashlib

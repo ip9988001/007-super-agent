@@ -1,9 +1,12 @@
+> 路径校准 2026-12-04：本文里的路径已按 007 本机（/root/super-agent-007）改过；标注 ⟨本机无: …⟩ 的是三号专有、本机没有的组件。
+> 「实际效果／坑」段落里的进程名、行号、耗时来自三号实测，**尚未在 007 重测**，引用时以本机实跑为准。
+
 # bandit 1.9.4
 
 > **一句话**：Python 源码安全 linter（AST 级），专抓 `eval` / `subprocess(shell=True)` / 硬编码密码这类模式。
 
 ## 实际效果（实测）
-- `bandit --version` = `bandit 1.9.4`（python 3.11.2）；`/data/tools/bin/bandit`（uv 装的）。
+- `bandit --version` = `bandit 1.9.4`（python 3.11.2）；`/usr/local/bin`（uv 装的）。
 - 实测扫 `t.py`（内容只有 `def f(x): return eval(x)`）：
   命中 `[B307:blacklist] Use of possibly insecure function`，
   `Severity: Medium / Confidence: High / CWE-78`，并打印源码行号 `./t.py:3:11`。

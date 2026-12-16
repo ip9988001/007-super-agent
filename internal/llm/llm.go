@@ -21,7 +21,10 @@ package llm
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,6 +32,8 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -36,13 +41,17 @@ import (
 	"007-super-agent/internal/executor"
 	"007-super-agent/internal/ledger"
 	"007-super-agent/internal/memory"
+	"007-super-agent/internal/prompt"
 	"007-super-agent/internal/registry"
+	"007-super-agent/internal/sanitize"
 )
 
 // DeepSeek 兼容 OpenAI 的地址与默认超时。
 const (
 	DefaultBaseURL = "https://api.deepseek.com"
-	DefaultTimeout = 120 * time.Second
+	// DefaultBetaBaseURL 是前缀续写（prefix completion）端点，path 不带 /v1。
+	DefaultBetaBaseURL = "https://api.deepseek.com/beta"
+	DefaultTimeout     = 120 * time.Second
 )
 
 // V4.1 Flash 定价（毫分/百万 token，1 毫分 = 0.001 元；2026-11-17 官方价）。
@@ -97,6 +106,8 @@ func CostMilli(hit, miss, out int64, peak bool) int64 {
 type Message struct {
 	Role    string `json:"role"`
 	Content string `json:"content"`
+	// Prefix 为 true 时是 assistant 预填（对话前缀续写，beta）：模型接着 content 往下写。
+	Prefix bool `json:"prefix,omitempty"`
 }
 
 // Zones 是缓存分区输入：A 冻结前缀放最前且内容固定；A2 换页摘要；
@@ -136,16 +147,27 @@ type Usage struct {
 
 // Client 是 DeepSeek 客户端。
 type Client struct {
-	Model       string
-	BaseURL     string
+	Model   string
+	BaseURL string
+	// BetaBaseURL 是对话前缀续写用的 beta 端点（path 不带 /v1）。
+	BetaBaseURL string
 	APIKey      string
 	Timeout     time.Duration
 	Peak        bool    // 高峰价 2 倍，默认 false（非高峰价）
 	Temperature float64 // 默认 0.2，分诊要确定性
-	Ledger      *ledger.Ledger
-	SessionID   string
-	TaskID      string
-	HTTP        *http.Client // nil 时用默认（带 Timeout）
+	// OnReasoning 拿到模型思维链（reasoning_content）时的旁路回调；nil 时不产生开销。
+	OnReasoning func(taskID, text string)
+
+	Ledger    *ledger.Ledger
+	SessionID string
+	TaskID    string
+	Mode      string       // 运行档位：unrestricted 时给技术类提示词拼授权块
+	HTTP      *http.Client // nil 时用默认（带 Timeout）
+
+	// DataDir 是 prompt 留痕的根目录（<DataDir>/prompts/<taskID>/）。
+	// main 里接的是配置的 data 目录；空时退回 ./data。留痕只在
+	// PROMPT_DUMP != 0 时写，见 dumpPrompt。
+	DataDir string
 }
 
 // New 建一个客户端。APIKey 为空时 Chat 调用会明确报错，不静默。
@@ -223,7 +245,8 @@ type chatRequest struct {
 type chatResponse struct {
 	Choices []struct {
 		Message struct {
-			Content string `json:"content"`
+			Content          string `json:"content"`
+			ReasoningContent string `json:"reasoning_content"`
 		} `json:"message"`
 	} `json:"choices"`
 	Usage struct {
@@ -249,29 +272,83 @@ func (c *Client) ChatTask(ctx context.Context, msgs []Message, taskID string) (s
 	return c.chatWithTask(ctx, msgs, taskID)
 }
 
+// ensureRedline 是红线的**唯一漏斗**：任何路径只要最终要发一次模型调用，
+// 都会经过 chatWithTask，所以在这里兜底就不会漏。
+//
+// 2026-12-04 查出 4 条路径绕过 CallTask 直接调 chatWithTask：
+// Chat / CallWithHistory / SummarizeCarryover（翻新摘要）/ 内部带任务号的调用。
+// 只在前置在 CallTask 里会漏掉这 4 条。
+func (c *Client) ensureRedline(msgs []Message) []Message {
+	if !prompt.Enabled(c.Mode) {
+		return msgs
+	}
+	r := prompt.Redline()
+	if r == "" {
+		return msgs
+	}
+	for _, m := range msgs {
+		if m.Role == "system" && prompt.HasRedline(m.Content) {
+			return msgs
+		}
+	}
+	out := make([]Message, 0, len(msgs)+1)
+	out = append(out, Message{Role: "system", Content: r})
+	return append(out, msgs...)
+}
+
 // chatWithTask 是 Chat 的真实实现。
 func (c *Client) chatWithTask(ctx context.Context, msgs []Message, taskID string) (string, Usage, error) {
+	base := strings.TrimRight(c.BaseURL, "/")
+	if base == "" {
+		base = DefaultBaseURL
+	}
+	return c.chat(ctx, msgs, taskID, base+"/v1/chat/completions")
+}
+
+// chatWithTaskPrefill 走 beta 端点的对话前缀续写：把 prefill 作为最后一条
+// assistant 消息（prefix=true），模型接着往下写。path 是 /beta/chat/completions（无 /v1）。
+func (c *Client) chatWithTaskPrefill(ctx context.Context, msgs []Message, taskID, prefill string) (string, Usage, error) {
+	prefill = strings.TrimSpace(prefill)
+	if prefill == "" {
+		return c.chatWithTask(ctx, msgs, taskID)
+	}
+	msgs = append(msgs, Message{Role: "assistant", Content: prefill, Prefix: true})
+	base := strings.TrimRight(c.BetaBaseURL, "/")
+	if base == "" {
+		base = DefaultBetaBaseURL
+	}
+	reply, u, err := c.chat(ctx, msgs, taskID, base+"/chat/completions")
+	if err != nil {
+		return "", u, err
+	}
+	// API 返回的 content 只有「预填之后」的部分，必须拼回前缀，
+	// 否则拿到的是半截 JSON（实测：正文完整、但缺 {"action":...} 外壳）。
+	return prefill + reply, u, nil
+}
+
+// chat 是统一的请求实现：url 由调用方给（正式 /v1/... 或 beta /beta/...）。
+func (c *Client) chat(ctx context.Context, msgs []Message, taskID, url string) (string, Usage, error) {
+	msgs = c.ensureRedline(msgs)
 	if strings.TrimSpace(c.APIKey) == "" {
 		return "", Usage{}, errors.New("llm: 未配置 DEEPSEEK_API_KEY")
 	}
 	if len(msgs) == 0 {
 		return "", Usage{}, errors.New("llm: 消息为空")
 	}
-	base := strings.TrimRight(c.BaseURL, "/")
-	if base == "" {
-		base = DefaultBaseURL
-	}
 	body, err := json.Marshal(chatRequest{Model: c.Model, Messages: msgs, Temperature: c.Temperature})
 	if err != nil {
 		return "", Usage{}, fmt.Errorf("llm: 组请求失败: %w", err)
 	}
+	// P0 留痕：把「实际发出去的 messages」落盘（默认开，PROMPT_DUMP=0 关）。
+	// 失败只记日志，绝不影响调用。
+	c.dumpPrompt(msgs, taskID, url)
 	timeout := c.Timeout
 	if timeout <= 0 {
 		timeout = DefaultTimeout
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v1/chat/completions", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return "", Usage{}, fmt.Errorf("llm: 建请求失败: %w", err)
 	}
@@ -307,6 +384,19 @@ func (c *Client) chatWithTask(ctx context.Context, msgs []Message, taskID string
 		CompletionTokens: cr.Usage.CompletionTokens,
 	}
 	c.recordExpense(u, taskID)
+	// 思维链旁路：拿到 reasoning_content 时通知（nil 零开销，panic 不连累调用）。
+	if c.OnReasoning != nil {
+		if r := cr.Choices[0].Message.ReasoningContent; r != "" {
+			func() {
+				defer func() {
+					if pv := recover(); pv != nil {
+						log.Printf("llm: OnReasoning panic task=%s: %v", taskID, pv)
+					}
+				}()
+				c.OnReasoning(taskID, r)
+			}()
+		}
+	}
 	return cr.Choices[0].Message.Content, u, nil
 }
 
@@ -332,7 +422,22 @@ func (c *Client) recordExpense(u Usage, taskID string) {
 // 放 system 消息最前（缓存分区 A 区），tail 放最后一条 user 消息
 // （C 区）。费用按 taskID 归属记账。TriageCall、规划器的 Plan/Verify
 // 调用都走这里，不各写一套 HTTP 逻辑。
+
+// withRedline 给 frozen 前置「共同红线」（幂等 + 档位门禁）。
+//
+// 为什么放在调用层：调模型的地方有 17 处（主循环、DIRECT、综合撰稿、翻新、
+// 精炼、自查、入口改写、锻造 8 步、纠偏、前置写任务书），它们读的是不同资产。
+// 在各自的提示词里写禁词必然有漏（2026-12-04 查出来综合撰稿和锻造 8 步完全裸奔），
+// 只有在这里统一前置，才可能做到「一处不漏」。
+func (c *Client) withRedline(frozen string) string {
+	if !prompt.Enabled(c.Mode) {
+		return frozen
+	}
+	return prompt.WithRedline(frozen)
+}
+
 func (c *Client) CallTask(taskID, frozen, tail string) (string, int64, int64, error) {
+	frozen = c.withRedline(frozen)
 	msgs := BuildMessages(Zones{Frozen: frozen, Tail: tail})
 	reply, u, err := c.chatWithTask(context.Background(), msgs, taskID)
 	if err != nil {
@@ -365,24 +470,10 @@ func (c *Client) TriageCallZones(frozen, carryover string, history []Message, ta
 // 超了只取尾部（最近的步骤最值得摘要）；上一段接续摘要不丢，单独留。
 const MaxSummaryMaterialRunes = 20000
 
-// rolloverSummaryPrompt 是翻新摘要的提示词（照旧备份 summaryPromptTemplate 原话，
+// prompt.Get("04_rollover") 是翻新摘要的提示词（照旧备份 summaryPromptTemplate 原话，
 // 三号的 5 段结构：800–5000 字、禁寒暄/过程/表格）。
 // 素材不拼进提示词、放 C 区尾巴——A 区必须内容固定才能命中缓存，
 // 这是 RefineL1 的同款做法。
-const rolloverSummaryPrompt = `你是会话压缩器。把下面这段会话/计划内容压缩成一份接续摘要，供下一个新会话继续干活（新会话看不到旧会话全文，只能看到这份摘要，所以关键信息一个都不能丢）。
-
-按实际信息量决定长度：不得少于 800 字，不得多于 5000 字。
-关键细节多就写到 5000 字为止；信息不足时宁可只写 800 字也不许凑字数。
-
-摘要分 5 段写：
-① 当前目标及为什么
-② 做到哪步 + 证据（路径/tag/commit）
-③ 关键决定与技术细节（路径/端口/命令/配置值/数字/阈值）
-④ 被推翻的结论与踩过的坑
-⑤ 下一步待办
-禁止：寒暄、过程叙述、表格、复述已知。
-
-下面是本会话的内容：`
 
 // SummarizeCarryover 调模型（本客户端的模型，生产上是 deepseek-flash）
 // 把已跑步骤写成一份接续摘要。提示词放 A 区（冻结）、素材放 C 区。
@@ -395,7 +486,7 @@ func (c *Client) SummarizeCarryover(ctx context.Context, taskID, material string
 	if utf8.RuneCountInString(material) > MaxSummaryMaterialRunes {
 		material = string([]rune(material)[utf8.RuneCountInString(material)-MaxSummaryMaterialRunes:])
 	}
-	msgs := BuildMessages(Zones{Frozen: rolloverSummaryPrompt, Tail: material})
+	msgs := BuildMessages(Zones{Frozen: prompt.WrapFrozen(c.Mode, prompt.KindTechnical, prompt.Get("04_rollover")), Tail: material})
 	reply, _, err := c.chatWithTask(ctx, msgs, taskID)
 	if err != nil {
 		return "", err
@@ -417,7 +508,20 @@ func (c *Client) SummarizeCarryover(ctx context.Context, taskID, material string
 // CallTaskCarryover 是带换页摘要的模型调用：frozen 放 A 区，
 // carryover（接续摘要）放 A2 区，tail 放 C 区。费用按 taskID 归属记账。
 // 主循环翻新后用这个调模型，摘要每轮都带上，直到任务结束。
+// CallTaskPrefill 与 CallTask 相同，但末尾带 assistant 预填（走 beta）。
+// prefill 为空时等价于 CallTask。
+func (c *Client) CallTaskPrefill(taskID, frozen, tail, prefill string) (string, int64, int64, error) {
+	frozen = c.withRedline(frozen)
+	msgs := BuildMessages(Zones{Frozen: frozen, Tail: tail})
+	reply, u, err := c.chatWithTaskPrefill(context.Background(), msgs, taskID, prefill)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	return reply, u.PromptTokens, u.CompletionTokens, nil
+}
+
 func (c *Client) CallTaskCarryover(taskID, frozen, carryover, tail string) (string, int64, int64, error) {
+	frozen = c.withRedline(frozen)
 	msgs := BuildMessages(Zones{Frozen: frozen, Carryover: carryover, Tail: tail})
 	reply, u, err := c.chatWithTask(context.Background(), msgs, taskID)
 	if err != nil {
@@ -506,14 +610,8 @@ func RunToolWithArgs(reg *registry.Registry, ex *executor.Executor, toolID strin
 	})
 }
 
-// refineSystemPrompt 是每日精炼的冻结提示词（放 A 区，内容固定才能命中缓存）：
+// prompt.Get("05_refine") 是每日精炼的冻结提示词（放 A 区，内容固定才能命中缓存）：
 // 只输出 JSON 数组，每条一个 Wiki 词条；不写解释、不写多余文字。
-const refineSystemPrompt = `你是超级 Agent 的记忆精炼器。把下面一天的 L1 日志提炼成 Wiki 词条。
-只输出一个 JSON 数组，不要任何解释、不要 markdown 代码围栏。数组每条的格式：
-{"kind":"concepts","title":"词条名","summary":"一句话摘要","body":"正文，多行文字"}
-kind 只能是 entities/concepts/sources/synthesis 四个之一；title 不含 / 与 ..；
-只提炼值得长期记住的事实、结论、约定，流水、重复、无意义的行跳过；
-没有值得记的内容就输出空数组 []。`
 
 // refineL1Entry 是模型回的单条词条（先按这个结构解析，再转 memory.WikiEntry）。
 type refineL1Entry struct {
@@ -539,7 +637,7 @@ func (c *Client) RefineL1(ctx context.Context, taskID, l1Text string) ([]memory.
 	if utf8.RuneCountInString(l1Text) > MaxRefineRunes {
 		l1Text = string([]rune(l1Text)[utf8.RuneCountInString(l1Text)-MaxRefineRunes:])
 	}
-	msgs := BuildMessages(Zones{Frozen: refineSystemPrompt, Tail: l1Text})
+	msgs := BuildMessages(Zones{Frozen: prompt.WrapFrozen(c.Mode, prompt.KindTechnical, prompt.Get("05_refine")), Tail: l1Text})
 	reply, _, err := c.chatWithTask(ctx, msgs, taskID)
 	if err != nil {
 		return nil, err
@@ -565,17 +663,10 @@ func (c *Client) RefineL1(ctx context.Context, taskID, l1Text string) ([]memory.
 	return out, nil
 }
 
-// reviewSelfEvolvePrompt 是每日自查的冻结提示词（放 A 区，内容固定才能命中缓存）：
+// prompt.Get("06_selfevolve") 是每日自查的冻结提示词（放 A 区，内容固定才能命中缓存）：
 // 只输出一个 JSON 对象，不要任何解释、不要 markdown 代码围栏。
 // 模型只点评信号，不编造信号之外的提议；阈值（同一签名 7 天内 ≥3 次）
 // 与分档（哪些能自动应用）由调用方代码强制执行，不由模型决定。
-const reviewSelfEvolvePrompt = `你是超级 Agent 的自进化审查器。只看下面 7 天账本聚合信号（每行“签名: 次数”，费用突增是天级信号），输出一个 JSON 对象，不要任何解释、不要 markdown 代码围栏。
-对象格式：
-{"lessons":["教训1","教训2"],"proposals":[{"signature":"exec_fail:cap-code-run-audit","kind":"registry_entrypoint_fix","tool_id":"cap-code-run-audit","new_entry_point":"tools/scripts/run-audit.sh","text":"提议内容一句话"}]}
-规则：
-- lessons：每条一句话，写值得长期记住的教训；没有就空数组。
-- proposals：只给出现 3 次及以上的问题提建议；kind 只能是 registry_entrypoint_fix（修注册表 entry_point 路径）、registry_verified（工具已修好、重新探针验证）、constitution（改宪法）、triage_prompt（改分诊提示词）、code（改执行层/网关代码）、other；registry_entrypoint_fix 必须给 tool_id 与 new_entry_point；与信号无关的提议不许编。
-- 只输出 JSON 对象。`
 
 // MaxReviewRunes 是单次自查送进模型的信号文本上限（字符，先转 []rune 切），
 // 防信号过多导致费用失控；超了只留计数行，丢错误样本。
@@ -592,7 +683,7 @@ func (c *Client) ReviewSelfEvolve(ctx context.Context, taskID, signalsText strin
 	if utf8.RuneCountInString(signalsText) > MaxReviewRunes {
 		signalsText = string([]rune(signalsText)[:MaxReviewRunes])
 	}
-	msgs := BuildMessages(Zones{Frozen: reviewSelfEvolvePrompt, Tail: signalsText})
+	msgs := BuildMessages(Zones{Frozen: prompt.WrapFrozen(c.Mode, prompt.KindTechnical, prompt.Get("06_selfevolve")), Tail: signalsText})
 	reply, _, err := c.chatWithTask(ctx, msgs, taskID)
 	if err != nil {
 		return "", err
@@ -606,4 +697,182 @@ func truncateRunes(s string, n int) string {
 		return s
 	}
 	return string([]rune(s)[:n])
+}
+
+// ---------- prompt 留痕（P0，2026-12-07） ----------
+//
+// 摸排结论：llm.go 686 行里 WriteFile 出现 0 次——实际发给模型的 messages
+// 发走即丢。结果是「这次改的 prompt 有没有用」「上一版喂了什么」全部无法
+// 归因，所有效果实验都建在一把没校过的尺子上。
+//
+// 这里把请求体原样落盘（gzip，0600）：
+//
+//	<DataDir>/prompts/<taskID>/<unixnano>-<request-hash>.json.gz
+//
+// 文件名前缀是纳秒时间戳（同任务内按名字排序 = 调用顺序），后缀哈希覆盖
+// model + messages + temperature：同一 hash = 喂进去的内容逐字节相同，
+// 跨任务/跨版本可直接比对。留痕失败只记日志，绝不影响调用。
+//
+// 开关与上限：PROMPT_DUMP=0 关闭（默认开）；每任务最多 60 份、整个
+// prompts 目录最多 300 个任务，超了从最旧的开始删。实测一份请求 gzip 后
+// 约 5-8 KB，按每天 600 次调用算约 4 MB/天。
+const (
+	promptDumpMaxPerTask = 60
+	promptDumpMaxTasks   = 300
+)
+
+// promptDumpBody 是一份留痕的完整内容（messages 就是发出去的那一份）。
+type promptDumpBody struct {
+	TS          string  `json:"ts"`
+	TaskID      string  `json:"task_id"`
+	SessionID   string  `json:"session_id,omitempty"`
+	Model       string  `json:"model"`
+	URL         string  `json:"url"`
+	Temperature float64 `json:"temperature"`
+	MsgCount    int     `json:"msg_count"`
+	// Redacted 是落盘前掩码掉的凭证处数（0 = 原文）；Raw 表示本次没掩码。
+	Redacted int       `json:"redacted,omitempty"`
+	Raw      bool      `json:"raw,omitempty"`
+	Messages []Message `json:"messages"`
+}
+
+// dumpPrompt 把一次请求的完整 messages 落盘。只由 chat 在组好请求体后调用。
+func (c *Client) dumpPrompt(msgs []Message, taskID, url string) {
+	if os.Getenv("PROMPT_DUMP") == "0" {
+		return
+	}
+	root := strings.TrimSpace(c.DataDir)
+	if root == "" {
+		root = "./data"
+	}
+	promptsDir := filepath.Join(root, "prompts")
+	dir := filepath.Join(promptsDir, safeTaskID(taskID))
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		log.Printf("llm: prompt 留痕建目录失败 task=%s: %v", taskID, err)
+		return
+	}
+	// 请求指纹：与真正发出去的 body 同源（model + messages + temperature）。
+	canon, err := json.Marshal(chatRequest{Model: c.Model, Messages: msgs, Temperature: c.Temperature})
+	if err != nil {
+		log.Printf("llm: prompt 留痕组指纹失败 task=%s: %v", taskID, err)
+		return
+	}
+	sum := sha256.Sum256(canon)
+	// 落盘侧掩码（2026-12-07 追加）：MODE=unrestricted 下 ScrubOutbound 整体
+	// 放行（用户 11-24 决定：密钥必须保持可用，只拦最终报告），而留痕在
+	// 发请求前落盘、绕过所有出站口。因此这里单独过一遍 sanitize.Sanitize：
+	// 它是不受 unrestricted 影响的纯掩码函数，只作用于这份副本，绝不改
+	// 即将发出的 msgs。要逐字节原文时设 PROMPT_DUMP_RAW=1（短时打开）。
+	outMsgs := msgs
+	redacted := 0
+	raw := os.Getenv("PROMPT_DUMP_RAW") == "1"
+	if !raw {
+		outMsgs = make([]Message, len(msgs))
+		copy(outMsgs, msgs)
+		for i := range outMsgs {
+			clean, n := sanitize.SanitizeCount(outMsgs[i].Content)
+			if n > 0 {
+				outMsgs[i].Content = clean
+				redacted += n
+			}
+		}
+	}
+	payload, err := json.Marshal(promptDumpBody{
+		TS:          time.Now().UTC().Format(time.RFC3339Nano),
+		TaskID:      taskID,
+		SessionID:   c.SessionID,
+		Model:       c.Model,
+		URL:         url,
+		Temperature: c.Temperature,
+		MsgCount:    len(msgs),
+		Redacted:    redacted,
+		Raw:         raw,
+		Messages:    outMsgs,
+	})
+	if err != nil {
+		log.Printf("llm: prompt 留痕序列化失败 task=%s: %v", taskID, err)
+		return
+	}
+	name := fmt.Sprintf("%d-%s.json.gz", time.Now().UnixNano(), hex.EncodeToString(sum[:8]))
+	path := filepath.Join(dir, name)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		log.Printf("llm: prompt 留痕写失败 task=%s: %v", taskID, err)
+		return
+	}
+	zw := gzip.NewWriter(f)
+	_, werr := zw.Write(payload)
+	zerr := zw.Close()
+	ferr := f.Close()
+	if werr != nil || zerr != nil || ferr != nil {
+		_ = os.Remove(path) // 半截文件比没有更坏：删掉，只记日志。
+		log.Printf("llm: prompt 留痕写失败 task=%s: write=%v gzip=%v close=%v", taskID, werr, zerr, ferr)
+		return
+	}
+	prunePromptFiles(dir, promptDumpMaxPerTask)
+	prunePromptTasks(promptsDir, promptDumpMaxTasks)
+}
+
+// safeTaskID 把 taskID 变成安全的单层目录名（模型/用户给的字符串不可信）。
+func safeTaskID(taskID string) string {
+	var b strings.Builder
+	for _, r := range taskID {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9',
+			r == '-', r == '_', r == '.':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+		if b.Len() >= 80 {
+			break
+		}
+	}
+	out := b.String()
+	if strings.Trim(out, "._") == "" {
+		return "unknown"
+	}
+	return out
+}
+
+// prunePromptFiles 只留目录里名字最新的 max 份（时间戳前缀，字典序即时间序）。
+func prunePromptFiles(dir string, max int) {
+	ents, err := os.ReadDir(dir)
+	if err != nil || len(ents) <= max {
+		return
+	}
+	sort.Slice(ents, func(i, j int) bool { return ents[i].Name() < ents[j].Name() })
+	for _, e := range ents[:len(ents)-max] {
+		_ = os.Remove(filepath.Join(dir, e.Name()))
+	}
+}
+
+// prunePromptTasks 只留最新 max 个任务目录（按 mtime），防止主目录无限长。
+func prunePromptTasks(root string, max int) {
+	ents, err := os.ReadDir(root)
+	if err != nil || len(ents) <= max {
+		return
+	}
+	type item struct {
+		name string
+		mod  time.Time
+	}
+	items := make([]item, 0, len(ents))
+	for _, e := range ents {
+		if !e.IsDir() {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		items = append(items, item{name: e.Name(), mod: info.ModTime()})
+	}
+	if len(items) <= max {
+		return
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].mod.Before(items[j].mod) })
+	for _, it := range items[:len(items)-max] {
+		_ = os.RemoveAll(filepath.Join(root, it.name))
+	}
 }

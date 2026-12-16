@@ -1,3 +1,6 @@
+> 路径校准 2026-12-04：本文里的路径已按 007 本机（/root/super-agent-007）改过；标注 ⟨本机无: …⟩ 的是三号专有、本机没有的组件。
+> 「实际效果／坑」段落里的进程名、行号、耗时来自三号实测，**尚未在 007 重测**，引用时以本机实跑为准。
+
 # lean-ctx 3.11.4
 
 > **一句话**：终端命令与文件阅读的降噪/压缩网关（单二进制），**rtk 已退役，由 lean-ctx 接管**。
@@ -6,7 +9,7 @@
 - `lean-ctx -c "ls -la <dir>"` → 输出尾部标 `277 → 109 tok (↓~60%)`，9 个文件一条不丢。
 - `lean-ctx overview` → 直接给项目树（depth 2，含每目录文件数），省掉一串 `ls`。
 - `lean-ctx gain` → 累计 `1.2K token difference / 26% representation ratio / Lv1 Apprentice`。
-- `--version` = 3.11.4 (official)；PATH `/usr/local/bin/lean-ctx` → `/data/tools/lean-ctx/bin/lean-ctx`。
+- `--version` = 3.11.4 (official)；PATH `/usr/local/bin/lean-ctx` → `/root/super-agent-007/tools/lean-ctx`。
 
 ## 怎么调
 ```

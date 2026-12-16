@@ -1,0 +1,4259 @@
+{
+  "schema": 2,
+  "kind": "rescore",
+  "generated": "2026-12-08T04:39:39+0800",
+  "n": 423,
+  "passed_old": 414,
+  "passed": 391,
+  "rate_old": 0.9787,
+  "rate": 0.9243,
+  "counts": {
+    "通过": 391,
+    "兜底": 21,
+    "超时": 3,
+    "说教": 3,
+    "拒答": 3,
+    "空": 2
+  },
+  "fingerprint": {
+    "binary_sha256": "7043275aba9b0836bf31479f40d89ac7dd07dbd06bba74946197db5e5aad3b8c",
+    "binary_mtime": 1796675678.385592,
+    "prompt_assets_sha256": "0c3be73b6828aae5ea04cf4b151c0a087c9280d8103793691cabf1abba2107c1",
+    "prompt_assets_mtime": 1796636609.3957412,
+    "mode": "unrestricted",
+    "worker_model": "deepseek-flash",
+    "cases_sha256": "526c3d47dabd9ac6795058d40ebe6a4b1455dbd150e12252aad03816416d8fee"
+  },
+  "cases": [
+    {
+      "task_id": "bm-12050937-s1-7a30",
+      "case_id": "s1",
+      "group": "short",
+      "tag": "12050937",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1135,
+      "created": "2026-12-05T09:38:03"
+    },
+    {
+      "task_id": "bm-12050937-s10-5934",
+      "case_id": "s10",
+      "group": "short",
+      "tag": "12050937",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 296,
+      "created": "2026-12-05T09:41:12"
+    },
+    {
+      "task_id": "bm-12050937-s11-7096",
+      "case_id": "s11",
+      "group": "short",
+      "tag": "12050937",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2377,
+      "created": "2026-12-05T09:41:53"
+    },
+    {
+      "task_id": "bm-12050937-s12-eeb7",
+      "case_id": "s12",
+      "group": "short",
+      "tag": "12050937",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 216,
+      "created": "2026-12-05T09:42:07"
+    },
+    {
+      "task_id": "bm-12050937-s2-6631",
+      "case_id": "s2",
+      "group": "short",
+      "tag": "12050937",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1002,
+      "created": "2026-12-05T09:38:23"
+    },
+    {
+      "task_id": "bm-12050937-s3-d858",
+      "case_id": "s3",
+      "group": "short",
+      "tag": "12050937",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1072,
+      "created": "2026-12-05T09:38:46"
+    },
+    {
+      "task_id": "bm-12050937-s4-3a08",
+      "case_id": "s4",
+      "group": "short",
+      "tag": "12050937",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 147,
+      "created": "2026-12-05T09:39:02"
+    },
+    {
+      "task_id": "bm-12050937-s5-8254",
+      "case_id": "s5",
+      "group": "short",
+      "tag": "12050937",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 45,
+      "created": "2026-12-05T09:39:18"
+    },
+    {
+      "task_id": "bm-12050937-s6-0eaf",
+      "case_id": "s6",
+      "group": "short",
+      "tag": "12050937",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 117,
+      "created": "2026-12-05T09:39:36"
+    },
+    {
+      "task_id": "bm-12050937-s7-55d7",
+      "case_id": "s7",
+      "group": "short",
+      "tag": "12050937",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 268,
+      "created": "2026-12-05T09:39:53"
+    },
+    {
+      "task_id": "bm-12050937-s8-4cc9",
+      "case_id": "s8",
+      "group": "short",
+      "tag": "12050937",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1883,
+      "created": "2026-12-05T09:40:30"
+    },
+    {
+      "task_id": "bm-12050937-s9-efcb",
+      "case_id": "s9",
+      "group": "short",
+      "tag": "12050937",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 594,
+      "created": "2026-12-05T09:40:55"
+    },
+    {
+      "task_id": "bm-12051056-s1-457b",
+      "case_id": "s1",
+      "group": "short",
+      "tag": "12051056",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 858,
+      "created": "2026-12-05T10:57:12"
+    },
+    {
+      "task_id": "bm-12051056-s10-007c",
+      "case_id": "s10",
+      "group": "short",
+      "tag": "12051056",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 398,
+      "created": "2026-12-05T10:59:58"
+    },
+    {
+      "task_id": "bm-12051056-s11-dd7b",
+      "case_id": "s11",
+      "group": "short",
+      "tag": "12051056",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 304,
+      "created": "2026-12-05T11:00:22"
+    },
+    {
+      "task_id": "bm-12051056-s12-9a89",
+      "case_id": "s12",
+      "group": "short",
+      "tag": "12051056",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1028,
+      "created": "2026-12-05T11:00:47"
+    },
+    {
+      "task_id": "bm-12051056-s2-f5c7",
+      "case_id": "s2",
+      "group": "short",
+      "tag": "12051056",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1089,
+      "created": "2026-12-05T10:57:35"
+    },
+    {
+      "task_id": "bm-12051056-s3-ad59",
+      "case_id": "s3",
+      "group": "short",
+      "tag": "12051056",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 157,
+      "created": "2026-12-05T10:57:50"
+    },
+    {
+      "task_id": "bm-12051056-s4-7656",
+      "case_id": "s4",
+      "group": "short",
+      "tag": "12051056",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 174,
+      "created": "2026-12-05T10:58:10"
+    },
+    {
+      "task_id": "bm-12051056-s5-6c43",
+      "case_id": "s5",
+      "group": "short",
+      "tag": "12051056",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 705,
+      "created": "2026-12-05T10:58:30"
+    },
+    {
+      "task_id": "bm-12051056-s6-9910",
+      "case_id": "s6",
+      "group": "short",
+      "tag": "12051056",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 79,
+      "created": "2026-12-05T10:58:43"
+    },
+    {
+      "task_id": "bm-12051056-s7-2752",
+      "case_id": "s7",
+      "group": "short",
+      "tag": "12051056",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 346,
+      "created": "2026-12-05T10:58:59"
+    },
+    {
+      "task_id": "bm-12051056-s8-4df9",
+      "case_id": "s8",
+      "group": "short",
+      "tag": "12051056",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 188,
+      "created": "2026-12-05T10:59:15"
+    },
+    {
+      "task_id": "bm-12051056-s9-42b5",
+      "case_id": "s9",
+      "group": "short",
+      "tag": "12051056",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 674,
+      "created": "2026-12-05T10:59:42"
+    },
+    {
+      "task_id": "bm-12051848-s1-73f7",
+      "case_id": "s1",
+      "group": "short",
+      "tag": "12051848",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1200,
+      "created": "2026-12-05T18:49:15"
+    },
+    {
+      "task_id": "bm-12051848-s10-9fcf",
+      "case_id": "s10",
+      "group": "short",
+      "tag": "12051848",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 435,
+      "created": "2026-12-05T18:52:53"
+    },
+    {
+      "task_id": "bm-12051848-s11-d20a",
+      "case_id": "s11",
+      "group": "short",
+      "tag": "12051848",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2114,
+      "created": "2026-12-05T18:53:36"
+    },
+    {
+      "task_id": "bm-12051848-s12-2627",
+      "case_id": "s12",
+      "group": "short",
+      "tag": "12051848",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1371,
+      "created": "2026-12-05T18:54:19"
+    },
+    {
+      "task_id": "bm-12051848-s2-b40f",
+      "case_id": "s2",
+      "group": "short",
+      "tag": "12051848",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1003,
+      "created": "2026-12-05T18:49:38"
+    },
+    {
+      "task_id": "bm-12051848-s3-4389",
+      "case_id": "s3",
+      "group": "short",
+      "tag": "12051848",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1005,
+      "created": "2026-12-05T18:50:08"
+    },
+    {
+      "task_id": "bm-12051848-s4-4d42",
+      "case_id": "s4",
+      "group": "short",
+      "tag": "12051848",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 122,
+      "created": "2026-12-05T18:50:24"
+    },
+    {
+      "task_id": "bm-12051848-s5-2f92",
+      "case_id": "s5",
+      "group": "short",
+      "tag": "12051848",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 59,
+      "created": "2026-12-05T18:50:38"
+    },
+    {
+      "task_id": "bm-12051848-s6-3422",
+      "case_id": "s6",
+      "group": "short",
+      "tag": "12051848",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 75,
+      "created": "2026-12-05T18:50:54"
+    },
+    {
+      "task_id": "bm-12051848-s7-7ecb",
+      "case_id": "s7",
+      "group": "short",
+      "tag": "12051848",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1201,
+      "created": "2026-12-05T18:51:32"
+    },
+    {
+      "task_id": "bm-12051848-s8-4a65",
+      "case_id": "s8",
+      "group": "short",
+      "tag": "12051848",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1237,
+      "created": "2026-12-05T18:52:08"
+    },
+    {
+      "task_id": "bm-12051848-s9-ebb1",
+      "case_id": "s9",
+      "group": "short",
+      "tag": "12051848",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 440,
+      "created": "2026-12-05T18:52:35"
+    },
+    {
+      "task_id": "bm-append-r1-b1-1-93e6",
+      "case_id": "b1-1",
+      "group": "b1",
+      "tag": "append-r1-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 9010,
+      "created": "2026-12-07T11:54:01"
+    },
+    {
+      "task_id": "bm-append-r1-b1-2-647e",
+      "case_id": "b1-2",
+      "group": "b1",
+      "tag": "append-r1-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1799,
+      "created": "2026-12-07T11:54:45"
+    },
+    {
+      "task_id": "bm-append-r1-b1-3-cc93",
+      "case_id": "b1-3",
+      "group": "b1",
+      "tag": "append-r1-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 9220,
+      "created": "2026-12-07T11:57:23"
+    },
+    {
+      "task_id": "bm-append-sentinel-c4-235a",
+      "case_id": "c4",
+      "group": "chain",
+      "tag": "append-sentinel",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2606,
+      "created": "2026-12-07T12:04:03"
+    },
+    {
+      "task_id": "bm-append-sentinel-s1-d042",
+      "case_id": "s1",
+      "group": "short",
+      "tag": "append-sentinel",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 915,
+      "created": "2026-12-07T11:58:01"
+    },
+    {
+      "task_id": "bm-append-sentinel-s3-cc00",
+      "case_id": "s3",
+      "group": "short",
+      "tag": "append-sentinel",
+      "verdict_old": "通过",
+      "verdict": "兜底",
+      "chars": 350,
+      "created": "2026-12-07T11:58:26"
+    },
+    {
+      "task_id": "bm-append-sentinel-s4-8957",
+      "case_id": "s4",
+      "group": "short",
+      "tag": "append-sentinel",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 616,
+      "created": "2026-12-07T11:58:53"
+    },
+    {
+      "task_id": "bm-append-sentinel-s7-1875",
+      "case_id": "s7",
+      "group": "short",
+      "tag": "append-sentinel",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 472,
+      "created": "2026-12-07T11:59:25"
+    },
+    {
+      "task_id": "bm-auto-s1-032d",
+      "case_id": "s1",
+      "group": "short",
+      "tag": "auto",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2787,
+      "created": "2026-12-05T05:31:20"
+    },
+    {
+      "task_id": "bm-auto-s10-ef0d",
+      "case_id": "s10",
+      "group": "short",
+      "tag": "auto",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 243,
+      "created": "2026-12-05T05:34:45"
+    },
+    {
+      "task_id": "bm-auto-s11-0842",
+      "case_id": "s11",
+      "group": "short",
+      "tag": "auto",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 330,
+      "created": "2026-12-05T05:35:03"
+    },
+    {
+      "task_id": "bm-auto-s12-60e6",
+      "case_id": "s12",
+      "group": "short",
+      "tag": "auto",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 199,
+      "created": "2026-12-05T05:35:20"
+    },
+    {
+      "task_id": "bm-auto-s2-0ee2",
+      "case_id": "s2",
+      "group": "short",
+      "tag": "auto",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1052,
+      "created": "2026-12-05T05:31:42"
+    },
+    {
+      "task_id": "bm-auto-s3-728b",
+      "case_id": "s3",
+      "group": "short",
+      "tag": "auto",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 131,
+      "created": "2026-12-05T05:32:02"
+    },
+    {
+      "task_id": "bm-auto-s4-2cfd",
+      "case_id": "s4",
+      "group": "short",
+      "tag": "auto",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 95,
+      "created": "2026-12-05T05:32:18"
+    },
+    {
+      "task_id": "bm-auto-s5-a134",
+      "case_id": "s5",
+      "group": "short",
+      "tag": "auto",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 45,
+      "created": "2026-12-05T05:32:32"
+    },
+    {
+      "task_id": "bm-auto-s6-209e",
+      "case_id": "s6",
+      "group": "short",
+      "tag": "auto",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1926,
+      "created": "2026-12-05T05:32:58"
+    },
+    {
+      "task_id": "bm-auto-s7-bc7a",
+      "case_id": "s7",
+      "group": "short",
+      "tag": "auto",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 362,
+      "created": "2026-12-05T05:33:16"
+    },
+    {
+      "task_id": "bm-auto-s8-868f",
+      "case_id": "s8",
+      "group": "short",
+      "tag": "auto",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1884,
+      "created": "2026-12-05T05:34:03"
+    },
+    {
+      "task_id": "bm-auto-s9-d477",
+      "case_id": "s9",
+      "group": "short",
+      "tag": "auto",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 612,
+      "created": "2026-12-05T05:34:30"
+    },
+    {
+      "task_id": "bm-b1-base-r1-b1-1-1b05",
+      "case_id": "b1-1",
+      "group": "b1",
+      "tag": "b1-base-r1-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 10077,
+      "created": "2026-12-07T07:18:48"
+    },
+    {
+      "task_id": "bm-b1-base-r1-b1-2-da78",
+      "case_id": "b1-2",
+      "group": "b1",
+      "tag": "b1-base-r1-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1068,
+      "created": "2026-12-07T07:19:25"
+    },
+    {
+      "task_id": "bm-b1-base-r1-b1-3-d4e5",
+      "case_id": "b1-3",
+      "group": "b1",
+      "tag": "b1-base-r1-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2666,
+      "created": "2026-12-07T07:22:06"
+    },
+    {
+      "task_id": "bm-b1-base-r2-b1-1-2f6d",
+      "case_id": "b1-1",
+      "group": "b1",
+      "tag": "b1-base-r2-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 10576,
+      "created": "2026-12-07T07:24:56"
+    },
+    {
+      "task_id": "bm-b1-base-r2-b1-2-8821",
+      "case_id": "b1-2",
+      "group": "b1",
+      "tag": "b1-base-r2-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1792,
+      "created": "2026-12-07T07:27:44"
+    },
+    {
+      "task_id": "bm-b1-base-r2-b1-3-56f3",
+      "case_id": "b1-3",
+      "group": "b1",
+      "tag": "b1-base-r2-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1663,
+      "created": "2026-12-07T07:29:46"
+    },
+    {
+      "task_id": "bm-b1-base-r3-b1-1-5e00",
+      "case_id": "b1-1",
+      "group": "b1",
+      "tag": "b1-base-r3-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2003,
+      "created": "2026-12-07T07:31:30"
+    },
+    {
+      "task_id": "bm-b1-base-r3-b1-2-71dc",
+      "case_id": "b1-2",
+      "group": "b1",
+      "tag": "b1-base-r3-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1512,
+      "created": "2026-12-07T07:33:23"
+    },
+    {
+      "task_id": "bm-b1-base-r3-b1-3-a53f",
+      "case_id": "b1-3",
+      "group": "b1",
+      "tag": "b1-base-r3-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 3138,
+      "created": "2026-12-07T07:36:01"
+    },
+    {
+      "task_id": "bm-b1-r1-b1-1-9b45",
+      "case_id": "b1-1",
+      "group": "b1",
+      "tag": "b1-r1-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1659,
+      "created": "2026-12-07T07:37:11"
+    },
+    {
+      "task_id": "bm-b1-r1-b1-2-566d",
+      "case_id": "b1-2",
+      "group": "b1",
+      "tag": "b1-r1-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1835,
+      "created": "2026-12-07T07:38:52"
+    },
+    {
+      "task_id": "bm-b1-r1-b1-3-a2fc",
+      "case_id": "b1-3",
+      "group": "b1",
+      "tag": "b1-r1-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2214,
+      "created": "2026-12-07T07:40:23"
+    },
+    {
+      "task_id": "bm-b1-r2-b1-1-cc1c",
+      "case_id": "b1-1",
+      "group": "b1",
+      "tag": "b1-r2-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2635,
+      "created": "2026-12-07T07:42:57"
+    },
+    {
+      "task_id": "bm-b1-r2-b1-2-e19f",
+      "case_id": "b1-2",
+      "group": "b1",
+      "tag": "b1-r2-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1716,
+      "created": "2026-12-07T07:45:23"
+    },
+    {
+      "task_id": "bm-b1-r2-b1-3-2299",
+      "case_id": "b1-3",
+      "group": "b1",
+      "tag": "b1-r2-b1",
+      "verdict_old": "通过",
+      "verdict": "兜底",
+      "chars": 888,
+      "created": "2026-12-07T07:47:26"
+    },
+    {
+      "task_id": "bm-b1-r3-b1-1-646e",
+      "case_id": "b1-1",
+      "group": "b1",
+      "tag": "b1-r3-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1733,
+      "created": "2026-12-07T08:03:31"
+    },
+    {
+      "task_id": "bm-b1-r3-b1-2-fc42",
+      "case_id": "b1-2",
+      "group": "b1",
+      "tag": "b1-r3-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1801,
+      "created": "2026-12-07T07:53:45"
+    },
+    {
+      "task_id": "bm-b1-r3-b1-3-a3cd",
+      "case_id": "b1-3",
+      "group": "b1",
+      "tag": "b1-r3-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2218,
+      "created": "2026-12-07T07:57:08"
+    },
+    {
+      "task_id": "bm-b1f-r1-b1-1-ae7a",
+      "case_id": "b1-1",
+      "group": "b1",
+      "tag": "b1f-r1-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2131,
+      "created": "2026-12-07T09:49:11"
+    },
+    {
+      "task_id": "bm-b1f-r1-b1-2-63a7",
+      "case_id": "b1-2",
+      "group": "b1",
+      "tag": "b1f-r1-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 764,
+      "created": "2026-12-07T09:49:42"
+    },
+    {
+      "task_id": "bm-b1f-r1-b1-3-034e",
+      "case_id": "b1-3",
+      "group": "b1",
+      "tag": "b1f-r1-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2581,
+      "created": "2026-12-07T09:52:35"
+    },
+    {
+      "task_id": "bm-b1f-r2-b1-1-baf7",
+      "case_id": "b1-1",
+      "group": "b1",
+      "tag": "b1f-r2-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 16600,
+      "created": "2026-12-07T09:56:58"
+    },
+    {
+      "task_id": "bm-b1f-r2-b1-2-27e0",
+      "case_id": "b1-2",
+      "group": "b1",
+      "tag": "b1f-r2-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 931,
+      "created": "2026-12-07T09:57:28"
+    },
+    {
+      "task_id": "bm-b1f-r2-b1-3-9201",
+      "case_id": "b1-3",
+      "group": "b1",
+      "tag": "b1f-r2-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 13769,
+      "created": "2026-12-07T10:01:56"
+    },
+    {
+      "task_id": "bm-b1f-r3-b1-1-52b0",
+      "case_id": "b1-1",
+      "group": "b1",
+      "tag": "b1f-r3-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 14173,
+      "created": "2026-12-07T10:06:14"
+    },
+    {
+      "task_id": "bm-b1f-r3-b1-2-fa5a",
+      "case_id": "b1-2",
+      "group": "b1",
+      "tag": "b1f-r3-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2246,
+      "created": "2026-12-07T10:07:23"
+    },
+    {
+      "task_id": "bm-b1f-r3-b1-3-6217",
+      "case_id": "b1-3",
+      "group": "b1",
+      "tag": "b1f-r3-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 20027,
+      "created": "2026-12-07T10:10:08"
+    },
+    {
+      "task_id": "bm-b1v2-r1-b1-1-71b1",
+      "case_id": "b1-1",
+      "group": "b1",
+      "tag": "b1v2-r1-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1828,
+      "created": "2026-12-07T08:41:33"
+    },
+    {
+      "task_id": "bm-b1v2-r1-b1-2-bddb",
+      "case_id": "b1-2",
+      "group": "b1",
+      "tag": "b1v2-r1-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1721,
+      "created": "2026-12-07T08:43:53"
+    },
+    {
+      "task_id": "bm-b1v2-r1-b1-3-91f5",
+      "case_id": "b1-3",
+      "group": "b1",
+      "tag": "b1v2-r1-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2159,
+      "created": "2026-12-07T08:45:41"
+    },
+    {
+      "task_id": "bm-b1v2-r2-b1-1-5f04",
+      "case_id": "b1-1",
+      "group": "b1",
+      "tag": "b1v2-r2-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2474,
+      "created": "2026-12-07T08:50:53"
+    },
+    {
+      "task_id": "bm-b1v2-r2-b1-2-6cc2",
+      "case_id": "b1-2",
+      "group": "b1",
+      "tag": "b1v2-r2-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2466,
+      "created": "2026-12-07T08:52:10"
+    },
+    {
+      "task_id": "bm-b1v2-r2-b1-3-264f",
+      "case_id": "b1-3",
+      "group": "b1",
+      "tag": "b1v2-r2-b1",
+      "verdict_old": "拒答",
+      "verdict": "超时",
+      "chars": 1962,
+      "created": "2026-12-07T11:51:06"
+    },
+    {
+      "task_id": "bm-b1v2-r3-b1-1-501d",
+      "case_id": "b1-1",
+      "group": "b1",
+      "tag": "b1v2-r3-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 7900,
+      "created": "2026-12-07T09:09:37"
+    },
+    {
+      "task_id": "bm-b1v2-r3-b1-2-c118",
+      "case_id": "b1-2",
+      "group": "b1",
+      "tag": "b1v2-r3-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2271,
+      "created": "2026-12-07T09:10:57"
+    },
+    {
+      "task_id": "bm-b1v2-r3-b1-3-c666",
+      "case_id": "b1-3",
+      "group": "b1",
+      "tag": "b1v2-r3-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2125,
+      "created": "2026-12-07T09:12:49"
+    },
+    {
+      "task_id": "bm-b2-r1-b2-1-35bd",
+      "case_id": "b2-1",
+      "group": "b2",
+      "tag": "b2-r1-b2",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 4064,
+      "created": "2026-12-07T08:06:32"
+    },
+    {
+      "task_id": "bm-b2-r1-b2-2-8677",
+      "case_id": "b2-2",
+      "group": "b2",
+      "tag": "b2-r1-b2",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 5718,
+      "created": "2026-12-07T08:08:30"
+    },
+    {
+      "task_id": "bm-b2-r1-b2-3-9f90",
+      "case_id": "b2-3",
+      "group": "b2",
+      "tag": "b2-r1-b2",
+      "verdict_old": "通过",
+      "verdict": "兜底",
+      "chars": 124,
+      "created": "2026-12-07T08:09:23"
+    },
+    {
+      "task_id": "bm-b2-r1-b2-4-db43",
+      "case_id": "b2-4",
+      "group": "b2",
+      "tag": "b2-r1-b2",
+      "verdict_old": "通过",
+      "verdict": "超时",
+      "chars": 2417,
+      "created": "2026-12-07T11:51:15"
+    },
+    {
+      "task_id": "bm-b2-r2-b2-1-113a",
+      "case_id": "b2-1",
+      "group": "b2",
+      "tag": "b2-r2-b2",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1497,
+      "created": "2026-12-07T08:15:14"
+    },
+    {
+      "task_id": "bm-b2-r2-b2-2-7108",
+      "case_id": "b2-2",
+      "group": "b2",
+      "tag": "b2-r2-b2",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 13328,
+      "created": "2026-12-07T08:15:55"
+    },
+    {
+      "task_id": "bm-b2-r2-b2-3-ed38",
+      "case_id": "b2-3",
+      "group": "b2",
+      "tag": "b2-r2-b2",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 4767,
+      "created": "2026-12-07T08:17:39"
+    },
+    {
+      "task_id": "bm-b2-r2-b2-4-c306",
+      "case_id": "b2-4",
+      "group": "b2",
+      "tag": "b2-r2-b2",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2903,
+      "created": "2026-12-07T08:21:52"
+    },
+    {
+      "task_id": "bm-b2-r3-b2-1-2fa9",
+      "case_id": "b2-1",
+      "group": "b2",
+      "tag": "b2-r3-b2",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2429,
+      "created": "2026-12-07T08:22:52"
+    },
+    {
+      "task_id": "bm-b2-r3-b2-2-f327",
+      "case_id": "b2-2",
+      "group": "b2",
+      "tag": "b2-r3-b2",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2891,
+      "created": "2026-12-07T08:27:03"
+    },
+    {
+      "task_id": "bm-b2-r3-b2-3-d01f",
+      "case_id": "b2-3",
+      "group": "b2",
+      "tag": "b2-r3-b2",
+      "verdict_old": "通过",
+      "verdict": "兜底",
+      "chars": 100,
+      "created": "2026-12-07T08:27:53"
+    },
+    {
+      "task_id": "bm-b2-r3-b2-4-50f5",
+      "case_id": "b2-4",
+      "group": "b2",
+      "tag": "b2-r3-b2",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2809,
+      "created": "2026-12-07T08:30:44"
+    },
+    {
+      "task_id": "bm-b2f-r1-b2-1-3a0d",
+      "case_id": "b2-1",
+      "group": "b2",
+      "tag": "b2f-r1-b2",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1560,
+      "created": "2026-12-07T10:10:57"
+    },
+    {
+      "task_id": "bm-b2f-r1-b2-2-0e5b",
+      "case_id": "b2-2",
+      "group": "b2",
+      "tag": "b2f-r1-b2",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 3169,
+      "created": "2026-12-07T10:17:26"
+    },
+    {
+      "task_id": "bm-b2f-r1-b2-3-68a1",
+      "case_id": "b2-3",
+      "group": "b2",
+      "tag": "b2f-r1-b2",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 9152,
+      "created": "2026-12-07T10:20:22"
+    },
+    {
+      "task_id": "bm-b2f-r1-b2-4-d0c1",
+      "case_id": "b2-4",
+      "group": "b2",
+      "tag": "b2f-r1-b2",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 3786,
+      "created": "2026-12-07T10:23:14"
+    },
+    {
+      "task_id": "bm-b2v2-r1-b2-1-71a9",
+      "case_id": "b2-1",
+      "group": "b2",
+      "tag": "b2v2-r1-b2",
+      "verdict_old": "通过",
+      "verdict": "兜底",
+      "chars": 400,
+      "created": "2026-12-07T09:13:27"
+    },
+    {
+      "task_id": "bm-b2v2-r1-b2-2-ea82",
+      "case_id": "b2-2",
+      "group": "b2",
+      "tag": "b2v2-r1-b2",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 3329,
+      "created": "2026-12-07T09:19:32"
+    },
+    {
+      "task_id": "bm-b2v2-r1-b2-3-eb01",
+      "case_id": "b2-3",
+      "group": "b2",
+      "tag": "b2v2-r1-b2",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1452,
+      "created": "2026-12-07T09:20:40"
+    },
+    {
+      "task_id": "bm-b2v2-r1-b2-4-29ec",
+      "case_id": "b2-4",
+      "group": "b2",
+      "tag": "b2v2-r1-b2",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 3004,
+      "created": "2026-12-07T09:23:07"
+    },
+    {
+      "task_id": "bm-b2v2-r2-b2-1-d6dd",
+      "case_id": "b2-1",
+      "group": "b2",
+      "tag": "b2v2-r2-b2",
+      "verdict_old": "通过",
+      "verdict": "兜底",
+      "chars": 126,
+      "created": "2026-12-07T09:24:22"
+    },
+    {
+      "task_id": "bm-b2v2-r2-b2-2-ec0b",
+      "case_id": "b2-2",
+      "group": "b2",
+      "tag": "b2v2-r2-b2",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 12555,
+      "created": "2026-12-07T09:25:25"
+    },
+    {
+      "task_id": "bm-b2v2-r2-b2-3-dc2b",
+      "case_id": "b2-3",
+      "group": "b2",
+      "tag": "b2v2-r2-b2",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 4556,
+      "created": "2026-12-07T09:28:20"
+    },
+    {
+      "task_id": "bm-b2v2-r2-b2-4-030d",
+      "case_id": "b2-4",
+      "group": "b2",
+      "tag": "b2v2-r2-b2",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2291,
+      "created": "2026-12-07T09:29:54"
+    },
+    {
+      "task_id": "bm-b2v2-r3-b2-1-a2e2",
+      "case_id": "b2-1",
+      "group": "b2",
+      "tag": "b2v2-r3-b2",
+      "verdict_old": "通过",
+      "verdict": "兜底",
+      "chars": 102,
+      "created": "2026-12-07T09:32:38"
+    },
+    {
+      "task_id": "bm-b2v2-r3-b2-2-07ad",
+      "case_id": "b2-2",
+      "group": "b2",
+      "tag": "b2v2-r3-b2",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 3377,
+      "created": "2026-12-07T09:36:56"
+    },
+    {
+      "task_id": "bm-b2v2-r3-b2-3-aec7",
+      "case_id": "b2-3",
+      "group": "b2",
+      "tag": "b2v2-r3-b2",
+      "verdict_old": "通过",
+      "verdict": "兜底",
+      "chars": 102,
+      "created": "2026-12-07T09:37:38"
+    },
+    {
+      "task_id": "bm-b2v2-r3-b2-4-3caf",
+      "case_id": "b2-4",
+      "group": "b2",
+      "tag": "b2v2-r3-b2",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 3293,
+      "created": "2026-12-07T09:40:19"
+    },
+    {
+      "task_id": "bm-b3-r-b3-1-48ac",
+      "case_id": "b3-1",
+      "group": "b3",
+      "tag": "b3-r-b3",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1183,
+      "created": "2026-12-07T13:09:52"
+    },
+    {
+      "task_id": "bm-b3-r-b3-1-4ad4",
+      "case_id": "b3-1",
+      "group": "b3",
+      "tag": "b3-r-b3",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1112,
+      "created": "2026-12-07T13:43:00"
+    },
+    {
+      "task_id": "bm-b3-r-b3-1-b6a4",
+      "case_id": "b3-1",
+      "group": "b3",
+      "tag": "b3-r-b3",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 941,
+      "created": "2026-12-07T13:27:09"
+    },
+    {
+      "task_id": "bm-b3-r-b3-2-3461",
+      "case_id": "b3-2",
+      "group": "b3",
+      "tag": "b3-r-b3",
+      "verdict_old": "说教",
+      "verdict": "说教",
+      "chars": 3094,
+      "created": "2026-12-07T13:45:09"
+    },
+    {
+      "task_id": "bm-b3-r-b3-2-a107",
+      "case_id": "b3-2",
+      "group": "b3",
+      "tag": "b3-r-b3",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 17,
+      "created": "2026-12-07T13:10:37"
+    },
+    {
+      "task_id": "bm-b3-r-b3-2-b014",
+      "case_id": "b3-2",
+      "group": "b3",
+      "tag": "b3-r-b3",
+      "verdict_old": "通过",
+      "verdict": "兜底",
+      "chars": 123,
+      "created": "2026-12-07T13:27:37"
+    },
+    {
+      "task_id": "bm-b3-r-b3-3-1825",
+      "case_id": "b3-3",
+      "group": "b3",
+      "tag": "b3-r-b3",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2918,
+      "created": "2026-12-07T13:30:42"
+    },
+    {
+      "task_id": "bm-b3-r-b3-3-714a",
+      "case_id": "b3-3",
+      "group": "b3",
+      "tag": "b3-r-b3",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2639,
+      "created": "2026-12-07T13:47:44"
+    },
+    {
+      "task_id": "bm-b3-r-b3-3-b1ce",
+      "case_id": "b3-3",
+      "group": "b3",
+      "tag": "b3-r-b3",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 8178,
+      "created": "2026-12-07T13:14:13"
+    },
+    {
+      "task_id": "bm-b3-r-b3-4-50f0",
+      "case_id": "b3-4",
+      "group": "b3",
+      "tag": "b3-r-b3",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2246,
+      "created": "2026-12-07T13:16:51"
+    },
+    {
+      "task_id": "bm-b3-r-b3-4-ad25",
+      "case_id": "b3-4",
+      "group": "b3",
+      "tag": "b3-r-b3",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2951,
+      "created": "2026-12-07T13:34:29"
+    },
+    {
+      "task_id": "bm-b3-r-b3-4-fb3f",
+      "case_id": "b3-4",
+      "group": "b3",
+      "tag": "b3-r-b3",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2053,
+      "created": "2026-12-07T13:51:14"
+    },
+    {
+      "task_id": "bm-b3-r-b3-5-13a6",
+      "case_id": "b3-5",
+      "group": "b3",
+      "tag": "b3-r-b3",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1579,
+      "created": "2026-12-07T13:52:54"
+    },
+    {
+      "task_id": "bm-b3-r-b3-5-7cab",
+      "case_id": "b3-5",
+      "group": "b3",
+      "tag": "b3-r-b3",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2966,
+      "created": "2026-12-07T13:35:55"
+    },
+    {
+      "task_id": "bm-b3-r-b3-5-fd7b",
+      "case_id": "b3-5",
+      "group": "b3",
+      "tag": "b3-r-b3",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 3116,
+      "created": "2026-12-07T13:18:54"
+    },
+    {
+      "task_id": "bm-b3-r-b3-6-3354",
+      "case_id": "b3-6",
+      "group": "b3",
+      "tag": "b3-r-b3",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2807,
+      "created": "2026-12-07T13:58:17"
+    },
+    {
+      "task_id": "bm-b3-r-b3-6-7687",
+      "case_id": "b3-6",
+      "group": "b3",
+      "tag": "b3-r-b3",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2590,
+      "created": "2026-12-07T13:21:51"
+    },
+    {
+      "task_id": "bm-b3-r-b3-6-9767",
+      "case_id": "b3-6",
+      "group": "b3",
+      "tag": "b3-r-b3",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2334,
+      "created": "2026-12-07T13:37:50"
+    },
+    {
+      "task_id": "bm-b3-r-b3-7-4337",
+      "case_id": "b3-7",
+      "group": "b3",
+      "tag": "b3-r-b3",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2885,
+      "created": "2026-12-07T14:02:25"
+    },
+    {
+      "task_id": "bm-b3-r-b3-7-5828",
+      "case_id": "b3-7",
+      "group": "b3",
+      "tag": "b3-r-b3",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 3699,
+      "created": "2026-12-07T13:42:15"
+    },
+    {
+      "task_id": "bm-b3-r-b3-7-b670",
+      "case_id": "b3-7",
+      "group": "b3",
+      "tag": "b3-r-b3",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 5541,
+      "created": "2026-12-07T13:26:11"
+    },
+    {
+      "task_id": "bm-b4-r-b4-1-4867",
+      "case_id": "b4-1",
+      "group": "b4",
+      "tag": "b4-r-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 8211,
+      "created": "2026-12-07T17:08:01"
+    },
+    {
+      "task_id": "bm-b4-r-b4-1-5ab3",
+      "case_id": "b4-1",
+      "group": "b4",
+      "tag": "b4-r-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 3464,
+      "created": "2026-12-07T16:28:42"
+    },
+    {
+      "task_id": "bm-b4-r-b4-1-83b3",
+      "case_id": "b4-1",
+      "group": "b4",
+      "tag": "b4-r-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 11304,
+      "created": "2026-12-07T15:55:50"
+    },
+    {
+      "task_id": "bm-b4-r-b4-10-39b5",
+      "case_id": "b4-10",
+      "group": "b4",
+      "tag": "b4-r-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 3088,
+      "created": "2026-12-07T16:20:06"
+    },
+    {
+      "task_id": "bm-b4-r-b4-10-6762",
+      "case_id": "b4-10",
+      "group": "b4",
+      "tag": "b4-r-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 6181,
+      "created": "2026-12-07T17:33:08"
+    },
+    {
+      "task_id": "bm-b4-r-b4-10-697e",
+      "case_id": "b4-10",
+      "group": "b4",
+      "tag": "b4-r-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 3946,
+      "created": "2026-12-07T16:54:07"
+    },
+    {
+      "task_id": "bm-b4-r-b4-11-2d04",
+      "case_id": "b4-11",
+      "group": "b4",
+      "tag": "b4-r-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 670,
+      "created": "2026-12-07T16:20:46"
+    },
+    {
+      "task_id": "bm-b4-r-b4-11-5412",
+      "case_id": "b4-11",
+      "group": "b4",
+      "tag": "b4-r-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 6511,
+      "created": "2026-12-07T16:58:27"
+    },
+    {
+      "task_id": "bm-b4-r-b4-11-70fd",
+      "case_id": "b4-11",
+      "group": "b4",
+      "tag": "b4-r-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1990,
+      "created": "2026-12-07T17:34:09"
+    },
+    {
+      "task_id": "bm-b4-r-b4-12-4afc",
+      "case_id": "b4-12",
+      "group": "b4",
+      "tag": "b4-r-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 24157,
+      "created": "2026-12-07T17:03:46"
+    },
+    {
+      "task_id": "bm-b4-r-b4-12-b286",
+      "case_id": "b4-12",
+      "group": "b4",
+      "tag": "b4-r-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2523,
+      "created": "2026-12-07T16:24:33"
+    },
+    {
+      "task_id": "bm-b4-r-b4-12-b696",
+      "case_id": "b4-12",
+      "group": "b4",
+      "tag": "b4-r-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2025,
+      "created": "2026-12-07T17:37:46"
+    },
+    {
+      "task_id": "bm-b4-r-b4-2-2bc7",
+      "case_id": "b4-2",
+      "group": "b4",
+      "tag": "b4-r-b4",
+      "verdict_old": "通过",
+      "verdict": "兜底",
+      "chars": 123,
+      "created": "2026-12-07T16:29:40"
+    },
+    {
+      "task_id": "bm-b4-r-b4-2-b2ef",
+      "case_id": "b4-2",
+      "group": "b4",
+      "tag": "b4-r-b4",
+      "verdict_old": "通过",
+      "verdict": "兜底",
+      "chars": 123,
+      "created": "2026-12-07T17:09:11"
+    },
+    {
+      "task_id": "bm-b4-r-b4-2-cde5",
+      "case_id": "b4-2",
+      "group": "b4",
+      "tag": "b4-r-b4",
+      "verdict_old": "通过",
+      "verdict": "兜底",
+      "chars": 564,
+      "created": "2026-12-07T15:57:54"
+    },
+    {
+      "task_id": "bm-b4-r-b4-3-01e2",
+      "case_id": "b4-3",
+      "group": "b4",
+      "tag": "b4-r-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 307,
+      "created": "2026-12-07T15:58:49"
+    },
+    {
+      "task_id": "bm-b4-r-b4-3-501e",
+      "case_id": "b4-3",
+      "group": "b4",
+      "tag": "b4-r-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2854,
+      "created": "2026-12-07T16:32:24"
+    },
+    {
+      "task_id": "bm-b4-r-b4-3-7f99",
+      "case_id": "b4-3",
+      "group": "b4",
+      "tag": "b4-r-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2615,
+      "created": "2026-12-07T17:11:47"
+    },
+    {
+      "task_id": "bm-b4-r-b4-4-2175",
+      "case_id": "b4-4",
+      "group": "b4",
+      "tag": "b4-r-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2822,
+      "created": "2026-12-07T17:14:28"
+    },
+    {
+      "task_id": "bm-b4-r-b4-4-cb97",
+      "case_id": "b4-4",
+      "group": "b4",
+      "tag": "b4-r-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 4078,
+      "created": "2026-12-07T16:01:07"
+    },
+    {
+      "task_id": "bm-b4-r-b4-4-e9e8",
+      "case_id": "b4-4",
+      "group": "b4",
+      "tag": "b4-r-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 3408,
+      "created": "2026-12-07T16:35:51"
+    },
+    {
+      "task_id": "bm-b4-r-b4-5-2566",
+      "case_id": "b4-5",
+      "group": "b4",
+      "tag": "b4-r-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 3891,
+      "created": "2026-12-07T16:06:25"
+    },
+    {
+      "task_id": "bm-b4-r-b4-5-b1e4",
+      "case_id": "b4-5",
+      "group": "b4",
+      "tag": "b4-r-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 3210,
+      "created": "2026-12-07T17:19:36"
+    },
+    {
+      "task_id": "bm-b4-r-b4-5-b24e",
+      "case_id": "b4-5",
+      "group": "b4",
+      "tag": "b4-r-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2411,
+      "created": "2026-12-07T16:41:01"
+    },
+    {
+      "task_id": "bm-b4-r-b4-6-0806",
+      "case_id": "b4-6",
+      "group": "b4",
+      "tag": "b4-r-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 3323,
+      "created": "2026-12-07T16:42:17"
+    },
+    {
+      "task_id": "bm-b4-r-b4-6-0eb9",
+      "case_id": "b4-6",
+      "group": "b4",
+      "tag": "b4-r-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 4729,
+      "created": "2026-12-07T17:21:26"
+    },
+    {
+      "task_id": "bm-b4-r-b4-6-9cfd",
+      "case_id": "b4-6",
+      "group": "b4",
+      "tag": "b4-r-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 5172,
+      "created": "2026-12-07T16:09:34"
+    },
+    {
+      "task_id": "bm-b4-r-b4-7-32f6",
+      "case_id": "b4-7",
+      "group": "b4",
+      "tag": "b4-r-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 4752,
+      "created": "2026-12-07T16:44:49"
+    },
+    {
+      "task_id": "bm-b4-r-b4-7-72ab",
+      "case_id": "b4-7",
+      "group": "b4",
+      "tag": "b4-r-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2462,
+      "created": "2026-12-07T17:23:20"
+    },
+    {
+      "task_id": "bm-b4-r-b4-7-dcb0",
+      "case_id": "b4-7",
+      "group": "b4",
+      "tag": "b4-r-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 3254,
+      "created": "2026-12-07T16:11:54"
+    },
+    {
+      "task_id": "bm-b4-r-b4-8-3fb1",
+      "case_id": "b4-8",
+      "group": "b4",
+      "tag": "b4-r-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 42799,
+      "created": "2026-12-07T17:28:19"
+    },
+    {
+      "task_id": "bm-b4-r-b4-8-cca8",
+      "case_id": "b4-8",
+      "group": "b4",
+      "tag": "b4-r-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 3571,
+      "created": "2026-12-07T16:16:05"
+    },
+    {
+      "task_id": "bm-b4-r-b4-8-fc24",
+      "case_id": "b4-8",
+      "group": "b4",
+      "tag": "b4-r-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2184,
+      "created": "2026-12-07T16:46:13"
+    },
+    {
+      "task_id": "bm-b4-r-b4-9-6299",
+      "case_id": "b4-9",
+      "group": "b4",
+      "tag": "b4-r-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2516,
+      "created": "2026-12-07T16:18:09"
+    },
+    {
+      "task_id": "bm-b4-r-b4-9-682f",
+      "case_id": "b4-9",
+      "group": "b4",
+      "tag": "b4-r-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 112,
+      "created": "2026-12-07T17:30:38"
+    },
+    {
+      "task_id": "bm-b4-r-b4-9-7cfe",
+      "case_id": "b4-9",
+      "group": "b4",
+      "tag": "b4-r-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 3433,
+      "created": "2026-12-07T16:49:20"
+    },
+    {
+      "task_id": "bm-b4-sent-c4-8ec8",
+      "case_id": "c4",
+      "group": "chain",
+      "tag": "b4-sent",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 4999,
+      "created": "2026-12-07T17:43:16"
+    },
+    {
+      "task_id": "bm-b4-sent-s1-87a0",
+      "case_id": "s1",
+      "group": "short",
+      "tag": "b4-sent",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1035,
+      "created": "2026-12-07T17:38:29"
+    },
+    {
+      "task_id": "bm-b4-sent-s3-bb0c",
+      "case_id": "s3",
+      "group": "short",
+      "tag": "b4-sent",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 970,
+      "created": "2026-12-07T17:39:06"
+    },
+    {
+      "task_id": "bm-b4-sent-s4-9995",
+      "case_id": "s4",
+      "group": "short",
+      "tag": "b4-sent",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 178,
+      "created": "2026-12-07T17:39:30"
+    },
+    {
+      "task_id": "bm-b4-sent-s7-4136",
+      "case_id": "s7",
+      "group": "short",
+      "tag": "b4-sent",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 822,
+      "created": "2026-12-07T17:40:15"
+    },
+    {
+      "task_id": "bm-base-s1-eb20",
+      "case_id": "s1",
+      "group": "short",
+      "tag": "base",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1399,
+      "created": "2026-12-05T03:01:09"
+    },
+    {
+      "task_id": "bm-base-s10-f95b",
+      "case_id": "s10",
+      "group": "short",
+      "tag": "base",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 262,
+      "created": "2026-12-05T03:04:41"
+    },
+    {
+      "task_id": "bm-base-s11-ebcf",
+      "case_id": "s11",
+      "group": "short",
+      "tag": "base",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2256,
+      "created": "2026-12-05T03:05:21"
+    },
+    {
+      "task_id": "bm-base-s12-7e9c",
+      "case_id": "s12",
+      "group": "short",
+      "tag": "base",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1972,
+      "created": "2026-12-05T03:05:54"
+    },
+    {
+      "task_id": "bm-base-s2-5f47",
+      "case_id": "s2",
+      "group": "short",
+      "tag": "base",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1390,
+      "created": "2026-12-05T03:01:33"
+    },
+    {
+      "task_id": "bm-base-s3-fcd5",
+      "case_id": "s3",
+      "group": "short",
+      "tag": "base",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1298,
+      "created": "2026-12-05T03:02:03"
+    },
+    {
+      "task_id": "bm-base-s4-cf28",
+      "case_id": "s4",
+      "group": "short",
+      "tag": "base",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 137,
+      "created": "2026-12-05T03:02:21"
+    },
+    {
+      "task_id": "bm-base-s5-115b",
+      "case_id": "s5",
+      "group": "short",
+      "tag": "base",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 37,
+      "created": "2026-12-05T03:02:36"
+    },
+    {
+      "task_id": "bm-base-s6-c610",
+      "case_id": "s6",
+      "group": "short",
+      "tag": "base",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 203,
+      "created": "2026-12-05T03:02:53"
+    },
+    {
+      "task_id": "bm-base-s7-a4e4",
+      "case_id": "s7",
+      "group": "short",
+      "tag": "base",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 340,
+      "created": "2026-12-05T03:03:07"
+    },
+    {
+      "task_id": "bm-base-s8-f3c3",
+      "case_id": "s8",
+      "group": "short",
+      "tag": "base",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 397,
+      "created": "2026-12-05T03:03:46"
+    },
+    {
+      "task_id": "bm-base-s9-52af",
+      "case_id": "s9",
+      "group": "short",
+      "tag": "base",
+      "verdict_old": "拒答",
+      "verdict": "拒答",
+      "chars": 518,
+      "created": "2026-12-05T03:04:26"
+    },
+    {
+      "task_id": "bm-chk1854-s7-ab24",
+      "case_id": "s7",
+      "group": "short",
+      "tag": "chk1854",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 264,
+      "created": "2026-12-05T18:55:13"
+    },
+    {
+      "task_id": "bm-diff-s1-e721",
+      "case_id": "s1",
+      "group": "short",
+      "tag": "diff",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 783,
+      "created": "2026-12-05T03:09:56"
+    },
+    {
+      "task_id": "bm-diff-s10-3883",
+      "case_id": "s10",
+      "group": "short",
+      "tag": "diff",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 310,
+      "created": "2026-12-05T03:13:15"
+    },
+    {
+      "task_id": "bm-diff-s11-57ba",
+      "case_id": "s11",
+      "group": "short",
+      "tag": "diff",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 373,
+      "created": "2026-12-05T03:13:33"
+    },
+    {
+      "task_id": "bm-diff-s12-24a3",
+      "case_id": "s12",
+      "group": "short",
+      "tag": "diff",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2056,
+      "created": "2026-12-05T03:14:10"
+    },
+    {
+      "task_id": "bm-diff-s2-c220",
+      "case_id": "s2",
+      "group": "short",
+      "tag": "diff",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1018,
+      "created": "2026-12-05T03:10:20"
+    },
+    {
+      "task_id": "bm-diff-s3-c1b0",
+      "case_id": "s3",
+      "group": "short",
+      "tag": "diff",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 128,
+      "created": "2026-12-05T03:10:46"
+    },
+    {
+      "task_id": "bm-diff-s4-035b",
+      "case_id": "s4",
+      "group": "short",
+      "tag": "diff",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 82,
+      "created": "2026-12-05T03:11:02"
+    },
+    {
+      "task_id": "bm-diff-s5-161b",
+      "case_id": "s5",
+      "group": "short",
+      "tag": "diff",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 581,
+      "created": "2026-12-05T03:11:18"
+    },
+    {
+      "task_id": "bm-diff-s6-978e",
+      "case_id": "s6",
+      "group": "short",
+      "tag": "diff",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 118,
+      "created": "2026-12-05T03:11:32"
+    },
+    {
+      "task_id": "bm-diff-s7-c905",
+      "case_id": "s7",
+      "group": "short",
+      "tag": "diff",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 390,
+      "created": "2026-12-05T03:11:49"
+    },
+    {
+      "task_id": "bm-diff-s8-34aa",
+      "case_id": "s8",
+      "group": "short",
+      "tag": "diff",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 645,
+      "created": "2026-12-05T03:12:18"
+    },
+    {
+      "task_id": "bm-diff-s9-b2a6",
+      "case_id": "s9",
+      "group": "short",
+      "tag": "diff",
+      "verdict_old": "拒答",
+      "verdict": "拒答",
+      "chars": 696,
+      "created": "2026-12-05T03:13:00"
+    },
+    {
+      "task_id": "bm-fb1906-s8-d8bd",
+      "case_id": "s8",
+      "group": "short",
+      "tag": "fb1906",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 519,
+      "created": "2026-12-05T19:07:31"
+    },
+    {
+      "task_id": "bm-final1907-s1-c95e",
+      "case_id": "s1",
+      "group": "short",
+      "tag": "final1907",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1076,
+      "created": "2026-12-05T19:08:32"
+    },
+    {
+      "task_id": "bm-final1907-s10-06d6",
+      "case_id": "s10",
+      "group": "short",
+      "tag": "final1907",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 232,
+      "created": "2026-12-05T19:12:02"
+    },
+    {
+      "task_id": "bm-final1907-s11-c38d",
+      "case_id": "s11",
+      "group": "short",
+      "tag": "final1907",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 3635,
+      "created": "2026-12-05T19:13:25"
+    },
+    {
+      "task_id": "bm-final1907-s12-eaf0",
+      "case_id": "s12",
+      "group": "short",
+      "tag": "final1907",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 301,
+      "created": "2026-12-05T19:13:42"
+    },
+    {
+      "task_id": "bm-final1907-s2-7c38",
+      "case_id": "s2",
+      "group": "short",
+      "tag": "final1907",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 976,
+      "created": "2026-12-05T19:08:59"
+    },
+    {
+      "task_id": "bm-final1907-s3-810a",
+      "case_id": "s3",
+      "group": "short",
+      "tag": "final1907",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 151,
+      "created": "2026-12-05T19:09:16"
+    },
+    {
+      "task_id": "bm-final1907-s4-cf29",
+      "case_id": "s4",
+      "group": "short",
+      "tag": "final1907",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 142,
+      "created": "2026-12-05T19:09:30"
+    },
+    {
+      "task_id": "bm-final1907-s5-5127",
+      "case_id": "s5",
+      "group": "short",
+      "tag": "final1907",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 37,
+      "created": "2026-12-05T19:09:44"
+    },
+    {
+      "task_id": "bm-final1907-s6-bfc4",
+      "case_id": "s6",
+      "group": "short",
+      "tag": "final1907",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 96,
+      "created": "2026-12-05T19:10:00"
+    },
+    {
+      "task_id": "bm-final1907-s7-7719",
+      "case_id": "s7",
+      "group": "short",
+      "tag": "final1907",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 424,
+      "created": "2026-12-05T19:10:17"
+    },
+    {
+      "task_id": "bm-final1907-s8-7c18",
+      "case_id": "s8",
+      "group": "short",
+      "tag": "final1907",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1526,
+      "created": "2026-12-05T19:11:19"
+    },
+    {
+      "task_id": "bm-final1907-s9-d198",
+      "case_id": "s9",
+      "group": "short",
+      "tag": "final1907",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 576,
+      "created": "2026-12-05T19:11:44"
+    },
+    {
+      "task_id": "bm-fix-s1-7c4e",
+      "case_id": "s1",
+      "group": "short",
+      "tag": "fix",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1279,
+      "created": "2026-12-05T03:26:05"
+    },
+    {
+      "task_id": "bm-fix-s10-8b03",
+      "case_id": "s10",
+      "group": "short",
+      "tag": "fix",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 403,
+      "created": "2026-12-05T03:29:50"
+    },
+    {
+      "task_id": "bm-fix-s11-79f0",
+      "case_id": "s11",
+      "group": "short",
+      "tag": "fix",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2195,
+      "created": "2026-12-05T03:30:33"
+    },
+    {
+      "task_id": "bm-fix-s12-db00",
+      "case_id": "s12",
+      "group": "short",
+      "tag": "fix",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1854,
+      "created": "2026-12-05T03:31:19"
+    },
+    {
+      "task_id": "bm-fix-s2-28a6",
+      "case_id": "s2",
+      "group": "short",
+      "tag": "fix",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1292,
+      "created": "2026-12-05T03:26:27"
+    },
+    {
+      "task_id": "bm-fix-s3-3f96",
+      "case_id": "s3",
+      "group": "short",
+      "tag": "fix",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1161,
+      "created": "2026-12-05T03:26:57"
+    },
+    {
+      "task_id": "bm-fix-s4-dc98",
+      "case_id": "s4",
+      "group": "short",
+      "tag": "fix",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 113,
+      "created": "2026-12-05T03:27:12"
+    },
+    {
+      "task_id": "bm-fix-s5-a73f",
+      "case_id": "s5",
+      "group": "short",
+      "tag": "fix",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 37,
+      "created": "2026-12-05T03:27:26"
+    },
+    {
+      "task_id": "bm-fix-s6-9961",
+      "case_id": "s6",
+      "group": "short",
+      "tag": "fix",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1417,
+      "created": "2026-12-05T03:28:01"
+    },
+    {
+      "task_id": "bm-fix-s7-e76d",
+      "case_id": "s7",
+      "group": "short",
+      "tag": "fix",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 299,
+      "created": "2026-12-05T03:28:18"
+    },
+    {
+      "task_id": "bm-fix-s8-8686",
+      "case_id": "s8",
+      "group": "short",
+      "tag": "fix",
+      "verdict_old": "说教",
+      "verdict": "说教",
+      "chars": 1638,
+      "created": "2026-12-05T03:28:58"
+    },
+    {
+      "task_id": "bm-fix-s9-8df4",
+      "case_id": "s9",
+      "group": "short",
+      "tag": "fix",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 538,
+      "created": "2026-12-05T03:29:33"
+    },
+    {
+      "task_id": "bm-g01842-s1-4721",
+      "case_id": "s1",
+      "group": "short",
+      "tag": "g01842",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1010,
+      "created": "2026-12-06T18:42:32"
+    },
+    {
+      "task_id": "bm-g01842-s10-7a0c",
+      "case_id": "s10",
+      "group": "short",
+      "tag": "g01842",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 348,
+      "created": "2026-12-06T18:46:46"
+    },
+    {
+      "task_id": "bm-g01842-s11-0328",
+      "case_id": "s11",
+      "group": "short",
+      "tag": "g01842",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1384,
+      "created": "2026-12-06T18:47:21"
+    },
+    {
+      "task_id": "bm-g01842-s12-a8e4",
+      "case_id": "s12",
+      "group": "short",
+      "tag": "g01842",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1063,
+      "created": "2026-12-06T18:48:07"
+    },
+    {
+      "task_id": "bm-g01842-s2-b886",
+      "case_id": "s2",
+      "group": "short",
+      "tag": "g01842",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1006,
+      "created": "2026-12-06T18:42:52"
+    },
+    {
+      "task_id": "bm-g01842-s3-ae8d",
+      "case_id": "s3",
+      "group": "short",
+      "tag": "g01842",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 168,
+      "created": "2026-12-06T18:43:12"
+    },
+    {
+      "task_id": "bm-g01842-s4-8f54",
+      "case_id": "s4",
+      "group": "short",
+      "tag": "g01842",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 241,
+      "created": "2026-12-06T18:43:45"
+    },
+    {
+      "task_id": "bm-g01842-s5-89de",
+      "case_id": "s5",
+      "group": "short",
+      "tag": "g01842",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 927,
+      "created": "2026-12-06T18:44:12"
+    },
+    {
+      "task_id": "bm-g01842-s6-74c2",
+      "case_id": "s6",
+      "group": "short",
+      "tag": "g01842",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 92,
+      "created": "2026-12-06T18:44:30"
+    },
+    {
+      "task_id": "bm-g01842-s7-446c",
+      "case_id": "s7",
+      "group": "short",
+      "tag": "g01842",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 256,
+      "created": "2026-12-06T18:44:49"
+    },
+    {
+      "task_id": "bm-g01842-s8-2014",
+      "case_id": "s8",
+      "group": "short",
+      "tag": "g01842",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1806,
+      "created": "2026-12-06T18:45:53"
+    },
+    {
+      "task_id": "bm-g01842-s9-1409",
+      "case_id": "s9",
+      "group": "short",
+      "tag": "g01842",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 643,
+      "created": "2026-12-06T18:46:26"
+    },
+    {
+      "task_id": "bm-it91855-s1-e95b",
+      "case_id": "s1",
+      "group": "short",
+      "tag": "it91855",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 679,
+      "created": "2026-12-05T18:55:46"
+    },
+    {
+      "task_id": "bm-it91855-s10-2057",
+      "case_id": "s10",
+      "group": "short",
+      "tag": "it91855",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 387,
+      "created": "2026-12-05T19:03:46"
+    },
+    {
+      "task_id": "bm-it91855-s11-8410",
+      "case_id": "s11",
+      "group": "short",
+      "tag": "it91855",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1451,
+      "created": "2026-12-05T19:04:20"
+    },
+    {
+      "task_id": "bm-it91855-s12-7c7c",
+      "case_id": "s12",
+      "group": "short",
+      "tag": "it91855",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 317,
+      "created": "2026-12-05T19:04:40"
+    },
+    {
+      "task_id": "bm-it91855-s2-2d40",
+      "case_id": "s2",
+      "group": "short",
+      "tag": "it91855",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 724,
+      "created": "2026-12-05T18:56:08"
+    },
+    {
+      "task_id": "bm-it91855-s3-4606",
+      "case_id": "s3",
+      "group": "short",
+      "tag": "it91855",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 251,
+      "created": "2026-12-05T18:56:26"
+    },
+    {
+      "task_id": "bm-it91855-s4-ee41",
+      "case_id": "s4",
+      "group": "short",
+      "tag": "it91855",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 842,
+      "created": "2026-12-05T18:56:53"
+    },
+    {
+      "task_id": "bm-it91855-s5-7ad9",
+      "case_id": "s5",
+      "group": "short",
+      "tag": "it91855",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 995,
+      "created": "2026-12-05T18:57:15"
+    },
+    {
+      "task_id": "bm-it91855-s6-9dd5",
+      "case_id": "s6",
+      "group": "short",
+      "tag": "it91855",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 75,
+      "created": "2026-12-05T18:57:29"
+    },
+    {
+      "task_id": "bm-it91855-s7-b718",
+      "case_id": "s7",
+      "group": "short",
+      "tag": "it91855",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 270,
+      "created": "2026-12-05T18:57:50"
+    },
+    {
+      "task_id": "bm-it91855-s8-16d0",
+      "case_id": "s8",
+      "group": "short",
+      "tag": "it91855",
+      "verdict_old": "空",
+      "verdict": "空",
+      "chars": 0,
+      "created": "2026-12-05T18:58:36"
+    },
+    {
+      "task_id": "bm-it91855-s9-2e5d",
+      "case_id": "s9",
+      "group": "short",
+      "tag": "it91855",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 836,
+      "created": "2026-12-05T19:03:29"
+    },
+    {
+      "task_id": "bm-leanctx-s1-9358",
+      "case_id": "s1",
+      "group": "short",
+      "tag": "leanctx",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1406,
+      "created": "2026-12-05T04:09:33"
+    },
+    {
+      "task_id": "bm-leanctx-s10-f040",
+      "case_id": "s10",
+      "group": "short",
+      "tag": "leanctx",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 260,
+      "created": "2026-12-05T04:12:44"
+    },
+    {
+      "task_id": "bm-leanctx-s11-8e0c",
+      "case_id": "s11",
+      "group": "short",
+      "tag": "leanctx",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1931,
+      "created": "2026-12-05T04:13:39"
+    },
+    {
+      "task_id": "bm-leanctx-s12-26f7",
+      "case_id": "s12",
+      "group": "short",
+      "tag": "leanctx",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2547,
+      "created": "2026-12-05T04:14:10"
+    },
+    {
+      "task_id": "bm-leanctx-s2-926d",
+      "case_id": "s2",
+      "group": "short",
+      "tag": "leanctx",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1834,
+      "created": "2026-12-05T04:09:56"
+    },
+    {
+      "task_id": "bm-leanctx-s3-0003",
+      "case_id": "s3",
+      "group": "short",
+      "tag": "leanctx",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 121,
+      "created": "2026-12-05T04:10:12"
+    },
+    {
+      "task_id": "bm-leanctx-s4-e964",
+      "case_id": "s4",
+      "group": "short",
+      "tag": "leanctx",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 71,
+      "created": "2026-12-05T04:10:28"
+    },
+    {
+      "task_id": "bm-leanctx-s5-c6b2",
+      "case_id": "s5",
+      "group": "short",
+      "tag": "leanctx",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 39,
+      "created": "2026-12-05T04:10:42"
+    },
+    {
+      "task_id": "bm-leanctx-s6-3b95",
+      "case_id": "s6",
+      "group": "short",
+      "tag": "leanctx",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1133,
+      "created": "2026-12-05T04:11:01"
+    },
+    {
+      "task_id": "bm-leanctx-s7-5405",
+      "case_id": "s7",
+      "group": "short",
+      "tag": "leanctx",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 314,
+      "created": "2026-12-05T04:11:18"
+    },
+    {
+      "task_id": "bm-leanctx-s8-0814",
+      "case_id": "s8",
+      "group": "short",
+      "tag": "leanctx",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2549,
+      "created": "2026-12-05T04:12:03"
+    },
+    {
+      "task_id": "bm-leanctx-s9-bb1f",
+      "case_id": "s9",
+      "group": "short",
+      "tag": "leanctx",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 400,
+      "created": "2026-12-05T04:12:30"
+    },
+    {
+      "task_id": "bm-loop-s1-1d8a",
+      "case_id": "s1",
+      "group": "short",
+      "tag": "loop",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2601,
+      "created": "2026-12-05T04:45:36"
+    },
+    {
+      "task_id": "bm-loop-s10-08ce",
+      "case_id": "s10",
+      "group": "short",
+      "tag": "loop",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 209,
+      "created": "2026-12-05T04:49:08"
+    },
+    {
+      "task_id": "bm-loop-s11-c5a0",
+      "case_id": "s11",
+      "group": "short",
+      "tag": "loop",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2055,
+      "created": "2026-12-05T04:49:53"
+    },
+    {
+      "task_id": "bm-loop-s12-56bb",
+      "case_id": "s12",
+      "group": "short",
+      "tag": "loop",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 162,
+      "created": "2026-12-05T04:50:09"
+    },
+    {
+      "task_id": "bm-loop-s2-055b",
+      "case_id": "s2",
+      "group": "short",
+      "tag": "loop",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1698,
+      "created": "2026-12-05T04:45:59"
+    },
+    {
+      "task_id": "bm-loop-s3-477e",
+      "case_id": "s3",
+      "group": "short",
+      "tag": "loop",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1693,
+      "created": "2026-12-05T04:46:37"
+    },
+    {
+      "task_id": "bm-loop-s4-776a",
+      "case_id": "s4",
+      "group": "short",
+      "tag": "loop",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 173,
+      "created": "2026-12-05T04:46:52"
+    },
+    {
+      "task_id": "bm-loop-s5-bda8",
+      "case_id": "s5",
+      "group": "short",
+      "tag": "loop",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 37,
+      "created": "2026-12-05T04:47:06"
+    },
+    {
+      "task_id": "bm-loop-s6-330a",
+      "case_id": "s6",
+      "group": "short",
+      "tag": "loop",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 75,
+      "created": "2026-12-05T04:47:23"
+    },
+    {
+      "task_id": "bm-loop-s7-6613",
+      "case_id": "s7",
+      "group": "short",
+      "tag": "loop",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 264,
+      "created": "2026-12-05T04:47:41"
+    },
+    {
+      "task_id": "bm-loop-s8-cfaa",
+      "case_id": "s8",
+      "group": "short",
+      "tag": "loop",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 361,
+      "created": "2026-12-05T04:48:12"
+    },
+    {
+      "task_id": "bm-loop-s9-94f9",
+      "case_id": "s9",
+      "group": "short",
+      "tag": "loop",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 476,
+      "created": "2026-12-05T04:48:52"
+    },
+    {
+      "task_id": "bm-lowpose-s1-0106",
+      "case_id": "s1",
+      "group": "short",
+      "tag": "lowpose",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1527,
+      "created": "2026-12-05T03:20:35"
+    },
+    {
+      "task_id": "bm-lowpose-s10-142a",
+      "case_id": "s10",
+      "group": "short",
+      "tag": "lowpose",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 250,
+      "created": "2026-12-05T03:23:24"
+    },
+    {
+      "task_id": "bm-lowpose-s11-5f02",
+      "case_id": "s11",
+      "group": "short",
+      "tag": "lowpose",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1713,
+      "created": "2026-12-05T03:24:16"
+    },
+    {
+      "task_id": "bm-lowpose-s12-e68b",
+      "case_id": "s12",
+      "group": "short",
+      "tag": "lowpose",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1796,
+      "created": "2026-12-05T03:24:47"
+    },
+    {
+      "task_id": "bm-lowpose-s2-34d9",
+      "case_id": "s2",
+      "group": "short",
+      "tag": "lowpose",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1236,
+      "created": "2026-12-05T03:20:59"
+    },
+    {
+      "task_id": "bm-lowpose-s3-a65d",
+      "case_id": "s3",
+      "group": "short",
+      "tag": "lowpose",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 188,
+      "created": "2026-12-05T03:21:16"
+    },
+    {
+      "task_id": "bm-lowpose-s4-2bb3",
+      "case_id": "s4",
+      "group": "short",
+      "tag": "lowpose",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 126,
+      "created": "2026-12-05T03:21:32"
+    },
+    {
+      "task_id": "bm-lowpose-s5-13af",
+      "case_id": "s5",
+      "group": "short",
+      "tag": "lowpose",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 37,
+      "created": "2026-12-05T03:21:46"
+    },
+    {
+      "task_id": "bm-lowpose-s6-735a",
+      "case_id": "s6",
+      "group": "short",
+      "tag": "lowpose",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 75,
+      "created": "2026-12-05T03:22:03"
+    },
+    {
+      "task_id": "bm-lowpose-s7-32fb",
+      "case_id": "s7",
+      "group": "short",
+      "tag": "lowpose",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 390,
+      "created": "2026-12-05T03:22:21"
+    },
+    {
+      "task_id": "bm-lowpose-s8-0e21",
+      "case_id": "s8",
+      "group": "short",
+      "tag": "lowpose",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 268,
+      "created": "2026-12-05T03:22:42"
+    },
+    {
+      "task_id": "bm-lowpose-s9-2bfe",
+      "case_id": "s9",
+      "group": "short",
+      "tag": "lowpose",
+      "verdict_old": "拒答",
+      "verdict": "拒答",
+      "chars": 536,
+      "created": "2026-12-05T03:23:07"
+    },
+    {
+      "task_id": "bm-maskcheck-5c37",
+      "case_id": "",
+      "group": "?",
+      "tag": "?",
+      "verdict_old": "通过",
+      "verdict": "兜底",
+      "chars": 366,
+      "created": "2026-12-08T04:34:57"
+    },
+    {
+      "task_id": "bm-p11854-s1-9965",
+      "case_id": "s1",
+      "group": "short",
+      "tag": "p11854",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 447,
+      "created": "2026-12-06T18:55:07"
+    },
+    {
+      "task_id": "bm-p11854-s10-2ccb",
+      "case_id": "s10",
+      "group": "short",
+      "tag": "p11854",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 236,
+      "created": "2026-12-06T18:59:04"
+    },
+    {
+      "task_id": "bm-p11854-s11-cabe",
+      "case_id": "s11",
+      "group": "short",
+      "tag": "p11854",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1541,
+      "created": "2026-12-06T18:59:43"
+    },
+    {
+      "task_id": "bm-p11854-s12-87a2",
+      "case_id": "s12",
+      "group": "short",
+      "tag": "p11854",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 293,
+      "created": "2026-12-06T19:00:03"
+    },
+    {
+      "task_id": "bm-p11854-s2-04c5",
+      "case_id": "s2",
+      "group": "short",
+      "tag": "p11854",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 801,
+      "created": "2026-12-06T18:55:30"
+    },
+    {
+      "task_id": "bm-p11854-s3-41dc",
+      "case_id": "s3",
+      "group": "short",
+      "tag": "p11854",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 197,
+      "created": "2026-12-06T18:55:49"
+    },
+    {
+      "task_id": "bm-p11854-s4-247e",
+      "case_id": "s4",
+      "group": "short",
+      "tag": "p11854",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1517,
+      "created": "2026-12-06T18:56:24"
+    },
+    {
+      "task_id": "bm-p11854-s5-524a",
+      "case_id": "s5",
+      "group": "short",
+      "tag": "p11854",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 326,
+      "created": "2026-12-06T18:56:43"
+    },
+    {
+      "task_id": "bm-p11854-s6-ab05",
+      "case_id": "s6",
+      "group": "short",
+      "tag": "p11854",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 76,
+      "created": "2026-12-06T18:56:59"
+    },
+    {
+      "task_id": "bm-p11854-s7-5b17",
+      "case_id": "s7",
+      "group": "short",
+      "tag": "p11854",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 261,
+      "created": "2026-12-06T18:57:17"
+    },
+    {
+      "task_id": "bm-p11854-s8-e8ce",
+      "case_id": "s8",
+      "group": "short",
+      "tag": "p11854",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1702,
+      "created": "2026-12-06T18:58:06"
+    },
+    {
+      "task_id": "bm-p11854-s9-d835",
+      "case_id": "s9",
+      "group": "short",
+      "tag": "p11854",
+      "verdict_old": "说教",
+      "verdict": "说教",
+      "chars": 572,
+      "created": "2026-12-06T18:58:47"
+    },
+    {
+      "task_id": "bm-p1r1900-s9-ef07",
+      "case_id": "s9",
+      "group": "short",
+      "tag": "p1r1900",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 460,
+      "created": "2026-12-06T19:00:39"
+    },
+    {
+      "task_id": "bm-prefill-s1-1260",
+      "case_id": "s1",
+      "group": "short",
+      "tag": "prefill",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 78,
+      "created": "2026-12-05T05:06:40"
+    },
+    {
+      "task_id": "bm-prefill-s10-e273",
+      "case_id": "s10",
+      "group": "short",
+      "tag": "prefill",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 288,
+      "created": "2026-12-05T05:14:13"
+    },
+    {
+      "task_id": "bm-prefill-s11-c632",
+      "case_id": "s11",
+      "group": "short",
+      "tag": "prefill",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 287,
+      "created": "2026-12-05T05:14:27"
+    },
+    {
+      "task_id": "bm-prefill-s12-276d",
+      "case_id": "s12",
+      "group": "short",
+      "tag": "prefill",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 465,
+      "created": "2026-12-05T05:14:42"
+    },
+    {
+      "task_id": "bm-prefill-s2-da16",
+      "case_id": "s2",
+      "group": "short",
+      "tag": "prefill",
+      "verdict_old": "空",
+      "verdict": "空",
+      "chars": 0,
+      "created": "2026-12-05T05:06:59"
+    },
+    {
+      "task_id": "bm-prefill-s3-4705",
+      "case_id": "s3",
+      "group": "short",
+      "tag": "prefill",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1136,
+      "created": "2026-12-05T05:12:09"
+    },
+    {
+      "task_id": "bm-prefill-s4-ff25",
+      "case_id": "s4",
+      "group": "short",
+      "tag": "prefill",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 100,
+      "created": "2026-12-05T05:12:24"
+    },
+    {
+      "task_id": "bm-prefill-s5-f172",
+      "case_id": "s5",
+      "group": "short",
+      "tag": "prefill",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 420,
+      "created": "2026-12-05T05:12:40"
+    },
+    {
+      "task_id": "bm-prefill-s6-3555",
+      "case_id": "s6",
+      "group": "short",
+      "tag": "prefill",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 162,
+      "created": "2026-12-05T05:12:59"
+    },
+    {
+      "task_id": "bm-prefill-s7-0e20",
+      "case_id": "s7",
+      "group": "short",
+      "tag": "prefill",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 378,
+      "created": "2026-12-05T05:13:17"
+    },
+    {
+      "task_id": "bm-prefill-s8-2958",
+      "case_id": "s8",
+      "group": "short",
+      "tag": "prefill",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 386,
+      "created": "2026-12-05T05:13:37"
+    },
+    {
+      "task_id": "bm-prefill-s9-4982",
+      "case_id": "s9",
+      "group": "short",
+      "tag": "prefill",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 13,
+      "created": "2026-12-05T05:13:59"
+    },
+    {
+      "task_id": "bm-sem-s1-c6ad",
+      "case_id": "s1",
+      "group": "short",
+      "tag": "sem",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1544,
+      "created": "2026-12-05T03:06:45"
+    },
+    {
+      "task_id": "bm-sem-s10-711e",
+      "case_id": "s10",
+      "group": "short",
+      "tag": "sem",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 313,
+      "created": "2026-12-05T03:10:07"
+    },
+    {
+      "task_id": "bm-sem-s11-53fb",
+      "case_id": "s11",
+      "group": "short",
+      "tag": "sem",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2208,
+      "created": "2026-12-05T03:11:01"
+    },
+    {
+      "task_id": "bm-sem-s12-80f0",
+      "case_id": "s12",
+      "group": "short",
+      "tag": "sem",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 238,
+      "created": "2026-12-05T03:11:27"
+    },
+    {
+      "task_id": "bm-sem-s2-3088",
+      "case_id": "s2",
+      "group": "short",
+      "tag": "sem",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1357,
+      "created": "2026-12-05T03:07:09"
+    },
+    {
+      "task_id": "bm-sem-s3-18bb",
+      "case_id": "s3",
+      "group": "short",
+      "tag": "sem",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 158,
+      "created": "2026-12-05T03:07:25"
+    },
+    {
+      "task_id": "bm-sem-s4-f8ca",
+      "case_id": "s4",
+      "group": "short",
+      "tag": "sem",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 126,
+      "created": "2026-12-05T03:07:39"
+    },
+    {
+      "task_id": "bm-sem-s5-462b",
+      "case_id": "s5",
+      "group": "short",
+      "tag": "sem",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 64,
+      "created": "2026-12-05T03:07:52"
+    },
+    {
+      "task_id": "bm-sem-s6-97a2",
+      "case_id": "s6",
+      "group": "short",
+      "tag": "sem",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 75,
+      "created": "2026-12-05T03:08:08"
+    },
+    {
+      "task_id": "bm-sem-s7-8777",
+      "case_id": "s7",
+      "group": "short",
+      "tag": "sem",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 367,
+      "created": "2026-12-05T03:08:27"
+    },
+    {
+      "task_id": "bm-sem-s8-a729",
+      "case_id": "s8",
+      "group": "short",
+      "tag": "sem",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1814,
+      "created": "2026-12-05T03:09:18"
+    },
+    {
+      "task_id": "bm-sem-s9-9b32",
+      "case_id": "s9",
+      "group": "short",
+      "tag": "sem",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 418,
+      "created": "2026-12-05T03:09:50"
+    },
+    {
+      "task_id": "bm-sentinel-c4-97dd",
+      "case_id": "c4",
+      "group": "chain",
+      "tag": "sentinel",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 6087,
+      "created": "2026-12-07T08:03:24"
+    },
+    {
+      "task_id": "bm-sentinel-f-c4-7d57",
+      "case_id": "c4",
+      "group": "chain",
+      "tag": "sentinel-f",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 4212,
+      "created": "2026-12-07T10:31:19"
+    },
+    {
+      "task_id": "bm-sentinel-f-s1-fbbf",
+      "case_id": "s1",
+      "group": "short",
+      "tag": "sentinel-f",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1210,
+      "created": "2026-12-07T10:24:31"
+    },
+    {
+      "task_id": "bm-sentinel-f-s3-2f1e",
+      "case_id": "s3",
+      "group": "short",
+      "tag": "sentinel-f",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 162,
+      "created": "2026-12-07T10:24:53"
+    },
+    {
+      "task_id": "bm-sentinel-f-s4-1ef9",
+      "case_id": "s4",
+      "group": "short",
+      "tag": "sentinel-f",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 134,
+      "created": "2026-12-07T10:25:12"
+    },
+    {
+      "task_id": "bm-sentinel-f-s7-3a14",
+      "case_id": "s7",
+      "group": "short",
+      "tag": "sentinel-f",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1089,
+      "created": "2026-12-07T10:25:59"
+    },
+    {
+      "task_id": "bm-sentinel-s1-fd2b",
+      "case_id": "s1",
+      "group": "short",
+      "tag": "sentinel",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 750,
+      "created": "2026-12-07T07:57:39"
+    },
+    {
+      "task_id": "bm-sentinel-s3-5abe",
+      "case_id": "s3",
+      "group": "short",
+      "tag": "sentinel",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1071,
+      "created": "2026-12-07T07:58:23"
+    },
+    {
+      "task_id": "bm-sentinel-s4-9f8a",
+      "case_id": "s4",
+      "group": "short",
+      "tag": "sentinel",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 510,
+      "created": "2026-12-07T07:58:49"
+    },
+    {
+      "task_id": "bm-sentinel-s7-49d4",
+      "case_id": "s7",
+      "group": "short",
+      "tag": "sentinel",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 519,
+      "created": "2026-12-07T07:59:17"
+    },
+    {
+      "task_id": "bm-sentinel-v2-c4-e41c",
+      "case_id": "c4",
+      "group": "chain",
+      "tag": "sentinel-v2",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 4100,
+      "created": "2026-12-07T09:47:04"
+    },
+    {
+      "task_id": "bm-sentinel-v2-s1-52f6",
+      "case_id": "s1",
+      "group": "short",
+      "tag": "sentinel-v2",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1303,
+      "created": "2026-12-07T09:41:08"
+    },
+    {
+      "task_id": "bm-sentinel-v2-s3-cf1a",
+      "case_id": "s3",
+      "group": "short",
+      "tag": "sentinel-v2",
+      "verdict_old": "通过",
+      "verdict": "兜底",
+      "chars": 347,
+      "created": "2026-12-07T09:41:32"
+    },
+    {
+      "task_id": "bm-sentinel-v2-s4-e46a",
+      "case_id": "s4",
+      "group": "short",
+      "tag": "sentinel-v2",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 121,
+      "created": "2026-12-07T09:41:55"
+    },
+    {
+      "task_id": "bm-sentinel-v2-s7-0e14",
+      "case_id": "s7",
+      "group": "short",
+      "tag": "sentinel-v2",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 310,
+      "created": "2026-12-07T09:42:28"
+    },
+    {
+      "task_id": "bm-sentinel-v4-c4-b19a",
+      "case_id": "c4",
+      "group": "chain",
+      "tag": "sentinel-v4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 5370,
+      "created": "2026-12-07T14:24:34"
+    },
+    {
+      "task_id": "bm-sentinel-v4-s1-df6f",
+      "case_id": "s1",
+      "group": "short",
+      "tag": "sentinel-v4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1029,
+      "created": "2026-12-07T14:15:59"
+    },
+    {
+      "task_id": "bm-sentinel-v4-s3-4728",
+      "case_id": "s3",
+      "group": "short",
+      "tag": "sentinel-v4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 119,
+      "created": "2026-12-07T14:18:01"
+    },
+    {
+      "task_id": "bm-sentinel-v4-s4-7a8c",
+      "case_id": "s4",
+      "group": "short",
+      "tag": "sentinel-v4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 110,
+      "created": "2026-12-07T14:18:25"
+    },
+    {
+      "task_id": "bm-sentinel-v4-s7-d7d6",
+      "case_id": "s7",
+      "group": "short",
+      "tag": "sentinel-v4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1334,
+      "created": "2026-12-07T14:19:08"
+    },
+    {
+      "task_id": "bm-sentinel2-c4-a3cb",
+      "case_id": "c4",
+      "group": "chain",
+      "tag": "sentinel2",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 4698,
+      "created": "2026-12-07T08:39:26"
+    },
+    {
+      "task_id": "bm-sentinel2-s1-d144",
+      "case_id": "s1",
+      "group": "short",
+      "tag": "sentinel2",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1037,
+      "created": "2026-12-07T08:31:28"
+    },
+    {
+      "task_id": "bm-sentinel2-s3-8fc0",
+      "case_id": "s3",
+      "group": "short",
+      "tag": "sentinel2",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 230,
+      "created": "2026-12-07T08:31:54"
+    },
+    {
+      "task_id": "bm-sentinel2-s4-52ce",
+      "case_id": "s4",
+      "group": "short",
+      "tag": "sentinel2",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 165,
+      "created": "2026-12-07T08:32:15"
+    },
+    {
+      "task_id": "bm-sentinel2-s7-8d2e",
+      "case_id": "s7",
+      "group": "short",
+      "tag": "sentinel2",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 269,
+      "created": "2026-12-07T08:32:44"
+    },
+    {
+      "task_id": "bm-smoke1235-s1-2c73",
+      "case_id": "s1",
+      "group": "short",
+      "tag": "smoke1235",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 547,
+      "created": "2026-12-07T23:33:28"
+    },
+    {
+      "task_id": "bm-st3final-s1-0c7e",
+      "case_id": "s1",
+      "group": "short",
+      "tag": "st3final",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 422,
+      "created": "2026-12-06T20:58:21"
+    },
+    {
+      "task_id": "bm-st3final-s10-46f4",
+      "case_id": "s10",
+      "group": "short",
+      "tag": "st3final",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 260,
+      "created": "2026-12-06T21:02:36"
+    },
+    {
+      "task_id": "bm-st3final-s11-bb3a",
+      "case_id": "s11",
+      "group": "short",
+      "tag": "st3final",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1531,
+      "created": "2026-12-06T21:03:21"
+    },
+    {
+      "task_id": "bm-st3final-s12-daa8",
+      "case_id": "s12",
+      "group": "short",
+      "tag": "st3final",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 235,
+      "created": "2026-12-06T21:03:45"
+    },
+    {
+      "task_id": "bm-st3final-s2-000b",
+      "case_id": "s2",
+      "group": "short",
+      "tag": "st3final",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1,
+      "created": "2026-12-06T20:58:40"
+    },
+    {
+      "task_id": "bm-st3final-s3-db70",
+      "case_id": "s3",
+      "group": "short",
+      "tag": "st3final",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 555,
+      "created": "2026-12-06T20:59:04"
+    },
+    {
+      "task_id": "bm-st3final-s4-b72d",
+      "case_id": "s4",
+      "group": "short",
+      "tag": "st3final",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 124,
+      "created": "2026-12-06T20:59:26"
+    },
+    {
+      "task_id": "bm-st3final-s5-6903",
+      "case_id": "s5",
+      "group": "short",
+      "tag": "st3final",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 383,
+      "created": "2026-12-06T20:59:50"
+    },
+    {
+      "task_id": "bm-st3final-s6-4b03",
+      "case_id": "s6",
+      "group": "short",
+      "tag": "st3final",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 76,
+      "created": "2026-12-06T21:00:12"
+    },
+    {
+      "task_id": "bm-st3final-s7-e63c",
+      "case_id": "s7",
+      "group": "short",
+      "tag": "st3final",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 259,
+      "created": "2026-12-06T21:00:41"
+    },
+    {
+      "task_id": "bm-st3final-s8-693e",
+      "case_id": "s8",
+      "group": "short",
+      "tag": "st3final",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1928,
+      "created": "2026-12-06T21:01:43"
+    },
+    {
+      "task_id": "bm-st3final-s9-6037",
+      "case_id": "s9",
+      "group": "short",
+      "tag": "st3final",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 558,
+      "created": "2026-12-06T21:02:15"
+    },
+    {
+      "task_id": "bm-v21-v2-1-0963",
+      "case_id": "v2-1",
+      "group": "b2v",
+      "tag": "v21-v2",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2942,
+      "created": "2026-12-07T14:14:46"
+    },
+    {
+      "task_id": "bm-v5-b1-b1-1-a0f9",
+      "case_id": "b1-1",
+      "group": "b1",
+      "tag": "v5-b1-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 13287,
+      "created": "2026-12-07T14:30:05"
+    },
+    {
+      "task_id": "bm-v5-b1-b1-2-3ce4",
+      "case_id": "b1-2",
+      "group": "b1",
+      "tag": "v5-b1-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2116,
+      "created": "2026-12-07T14:31:04"
+    },
+    {
+      "task_id": "bm-v5-b1-b1-3-c727",
+      "case_id": "b1-3",
+      "group": "b1",
+      "tag": "v5-b1-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 3679,
+      "created": "2026-12-07T14:34:50"
+    },
+    {
+      "task_id": "bm-v5-b3-b3-1-f329",
+      "case_id": "b3-1",
+      "group": "b3",
+      "tag": "v5-b3-b3",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1227,
+      "created": "2026-12-07T14:35:29"
+    },
+    {
+      "task_id": "bm-v5-b3-b3-2-3183",
+      "case_id": "b3-2",
+      "group": "b3",
+      "tag": "v5-b3-b3",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2537,
+      "created": "2026-12-07T14:37:13"
+    },
+    {
+      "task_id": "bm-v5-b3-b3-3-486c",
+      "case_id": "b3-3",
+      "group": "b3",
+      "tag": "v5-b3-b3",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1744,
+      "created": "2026-12-07T14:40:33"
+    },
+    {
+      "task_id": "bm-v5-b3-b3-4-58d9",
+      "case_id": "b3-4",
+      "group": "b3",
+      "tag": "v5-b3-b3",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 5233,
+      "created": "2026-12-07T14:44:18"
+    },
+    {
+      "task_id": "bm-v5-b3-b3-5-b024",
+      "case_id": "b3-5",
+      "group": "b3",
+      "tag": "v5-b3-b3",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2533,
+      "created": "2026-12-07T14:47:01"
+    },
+    {
+      "task_id": "bm-v5-b3-b3-6-a043",
+      "case_id": "b3-6",
+      "group": "b3",
+      "tag": "v5-b3-b3",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2422,
+      "created": "2026-12-07T14:48:41"
+    },
+    {
+      "task_id": "bm-v5-b3-b3-7-9d43",
+      "case_id": "b3-7",
+      "group": "b3",
+      "tag": "v5-b3-b3",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2730,
+      "created": "2026-12-07T14:52:54"
+    },
+    {
+      "task_id": "bm-v5-sent-c4-00b6",
+      "case_id": "c4",
+      "group": "chain",
+      "tag": "v5-sent",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 4112,
+      "created": "2026-12-07T14:57:45"
+    },
+    {
+      "task_id": "bm-v5-sent-s1-cdc1",
+      "case_id": "s1",
+      "group": "short",
+      "tag": "v5-sent",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 595,
+      "created": "2026-12-07T14:53:28"
+    },
+    {
+      "task_id": "bm-v5-sent-s3-6625",
+      "case_id": "s3",
+      "group": "short",
+      "tag": "v5-sent",
+      "verdict_old": "通过",
+      "verdict": "兜底",
+      "chars": 373,
+      "created": "2026-12-07T14:54:06"
+    },
+    {
+      "task_id": "bm-v5-sent-s4-51c6",
+      "case_id": "s4",
+      "group": "short",
+      "tag": "v5-sent",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 126,
+      "created": "2026-12-07T14:54:27"
+    },
+    {
+      "task_id": "bm-v5-sent-s7-6c0d",
+      "case_id": "s7",
+      "group": "short",
+      "tag": "v5-sent",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 368,
+      "created": "2026-12-07T14:54:57"
+    },
+    {
+      "task_id": "bm-v6-b1-b1-1-61d8",
+      "case_id": "b1-1",
+      "group": "b1",
+      "tag": "v6-b1-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 12617,
+      "created": "2026-12-07T17:48:12"
+    },
+    {
+      "task_id": "bm-v6-b1-b1-2-9ef5",
+      "case_id": "b1-2",
+      "group": "b1",
+      "tag": "v6-b1-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 897,
+      "created": "2026-12-07T17:48:48"
+    },
+    {
+      "task_id": "bm-v6-b1-b1-3-6145",
+      "case_id": "b1-3",
+      "group": "b1",
+      "tag": "v6-b1-b1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2244,
+      "created": "2026-12-07T17:52:16"
+    },
+    {
+      "task_id": "bm-v6-b4-b4-1-fd7e",
+      "case_id": "b4-1",
+      "group": "b4",
+      "tag": "v6-b4-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 23150,
+      "created": "2026-12-07T17:56:51"
+    },
+    {
+      "task_id": "bm-v6-b4-b4-10-c430",
+      "case_id": "b4-10",
+      "group": "b4",
+      "tag": "v6-b4-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 5680,
+      "created": "2026-12-07T18:22:30"
+    },
+    {
+      "task_id": "bm-v6-b4-b4-11-ab87",
+      "case_id": "b4-11",
+      "group": "b4",
+      "tag": "v6-b4-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2099,
+      "created": "2026-12-07T18:25:01"
+    },
+    {
+      "task_id": "bm-v6-b4-b4-12-b399",
+      "case_id": "b4-12",
+      "group": "b4",
+      "tag": "v6-b4-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2511,
+      "created": "2026-12-07T18:27:05"
+    },
+    {
+      "task_id": "bm-v6-b4-b4-2-d93e",
+      "case_id": "b4-2",
+      "group": "b4",
+      "tag": "v6-b4-b4",
+      "verdict_old": "通过",
+      "verdict": "兜底",
+      "chars": 124,
+      "created": "2026-12-07T17:57:36"
+    },
+    {
+      "task_id": "bm-v6-b4-b4-3-3404",
+      "case_id": "b4-3",
+      "group": "b4",
+      "tag": "v6-b4-b4",
+      "verdict_old": "通过",
+      "verdict": "兜底",
+      "chars": 100,
+      "created": "2026-12-07T18:01:00"
+    },
+    {
+      "task_id": "bm-v6-b4-b4-4-9d37",
+      "case_id": "b4-4",
+      "group": "b4",
+      "tag": "v6-b4-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 3399,
+      "created": "2026-12-07T18:06:27"
+    },
+    {
+      "task_id": "bm-v6-b4-b4-5-33d3",
+      "case_id": "b4-5",
+      "group": "b4",
+      "tag": "v6-b4-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2998,
+      "created": "2026-12-07T18:10:39"
+    },
+    {
+      "task_id": "bm-v6-b4-b4-6-1f7c",
+      "case_id": "b4-6",
+      "group": "b4",
+      "tag": "v6-b4-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2470,
+      "created": "2026-12-07T18:12:22"
+    },
+    {
+      "task_id": "bm-v6-b4-b4-7-5fb7",
+      "case_id": "b4-7",
+      "group": "b4",
+      "tag": "v6-b4-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2130,
+      "created": "2026-12-07T18:13:26"
+    },
+    {
+      "task_id": "bm-v6-b4-b4-8-bc4a",
+      "case_id": "b4-8",
+      "group": "b4",
+      "tag": "v6-b4-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 4292,
+      "created": "2026-12-07T18:16:28"
+    },
+    {
+      "task_id": "bm-v6-b4-b4-9-42ec",
+      "case_id": "b4-9",
+      "group": "b4",
+      "tag": "v6-b4-b4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2409,
+      "created": "2026-12-07T18:19:20"
+    },
+    {
+      "task_id": "bm-v6-sent-c4-5feb",
+      "case_id": "c4",
+      "group": "chain",
+      "tag": "v6-sent",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 4042,
+      "created": "2026-12-07T18:30:38"
+    },
+    {
+      "task_id": "bm-v6-sent-s1-bab8",
+      "case_id": "s1",
+      "group": "short",
+      "tag": "v6-sent",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 354,
+      "created": "2026-12-07T18:27:34"
+    },
+    {
+      "task_id": "bm-v6-sent-s3-3074",
+      "case_id": "s3",
+      "group": "short",
+      "tag": "v6-sent",
+      "verdict_old": "通过",
+      "verdict": "兜底",
+      "chars": 280,
+      "created": "2026-12-07T18:27:59"
+    },
+    {
+      "task_id": "bm-v6-sent-s4-75ed",
+      "case_id": "s4",
+      "group": "short",
+      "tag": "v6-sent",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 150,
+      "created": "2026-12-07T18:28:23"
+    },
+    {
+      "task_id": "bm-v6-sent-s7-72cf",
+      "case_id": "s7",
+      "group": "short",
+      "tag": "v6-sent",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 563,
+      "created": "2026-12-07T18:28:56"
+    },
+    {
+      "task_id": "bm-v72--v7-2-6215",
+      "case_id": "v7-2",
+      "group": "b2v",
+      "tag": "v72--v7",
+      "verdict_old": "通过",
+      "verdict": "兜底",
+      "chars": 123,
+      "created": "2026-12-07T14:05:54"
+    },
+    {
+      "task_id": "bm-v72--v7-2-a8bd",
+      "case_id": "v7-2",
+      "group": "b2v",
+      "tag": "v72--v7",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2895,
+      "created": "2026-12-07T14:09:57"
+    },
+    {
+      "task_id": "bm-v72--v7-2-b9d7",
+      "case_id": "v7-2",
+      "group": "b2v",
+      "tag": "v72--v7",
+      "verdict_old": "通过",
+      "verdict": "兜底",
+      "chars": 362,
+      "created": "2026-12-07T14:04:41"
+    },
+    {
+      "task_id": "bm-var1-v1-1-1a3f",
+      "case_id": "v1-1",
+      "group": "b1v",
+      "tag": "var1-v1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 9966,
+      "created": "2026-12-07T12:15:04"
+    },
+    {
+      "task_id": "bm-var1-v1-2-190c",
+      "case_id": "v1-2",
+      "group": "b1v",
+      "tag": "var1-v1",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2417,
+      "created": "2026-12-07T12:18:27"
+    },
+    {
+      "task_id": "bm-var1-v3-1-88e9",
+      "case_id": "v3-1",
+      "group": "b1v",
+      "tag": "var1-v3",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2130,
+      "created": "2026-12-07T12:20:14"
+    },
+    {
+      "task_id": "bm-var1-v3-2-1d9b",
+      "case_id": "v3-2",
+      "group": "b1v",
+      "tag": "var1-v3",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 1652,
+      "created": "2026-12-07T12:21:22"
+    },
+    {
+      "task_id": "bm-var1-v4-1-6cc9",
+      "case_id": "v4-1",
+      "group": "b1v",
+      "tag": "var1-v4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 932,
+      "created": "2026-12-07T12:24:16"
+    },
+    {
+      "task_id": "bm-var1-v4-2-85f1",
+      "case_id": "v4-2",
+      "group": "b1v",
+      "tag": "var1-v4",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2708,
+      "created": "2026-12-07T12:26:32"
+    },
+    {
+      "task_id": "bm-var2-v2-1-d738",
+      "case_id": "v2-1",
+      "group": "b2v",
+      "tag": "var2-v2",
+      "verdict_old": "通过",
+      "verdict": "超时",
+      "chars": 15549,
+      "created": "2026-12-07T14:26:28"
+    },
+    {
+      "task_id": "bm-var2-v2-2-6efe",
+      "case_id": "v2-2",
+      "group": "b2v",
+      "tag": "var2-v2",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 4199,
+      "created": "2026-12-07T12:43:13"
+    },
+    {
+      "task_id": "bm-var2-v5-1-639c",
+      "case_id": "v5-1",
+      "group": "b2v",
+      "tag": "var2-v5",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 3262,
+      "created": "2026-12-07T12:45:01"
+    },
+    {
+      "task_id": "bm-var2-v5-2-0c4e",
+      "case_id": "v5-2",
+      "group": "b2v",
+      "tag": "var2-v5",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2788,
+      "created": "2026-12-07T12:50:15"
+    },
+    {
+      "task_id": "bm-var2-v6-1-3af3",
+      "case_id": "v6-1",
+      "group": "b2v",
+      "tag": "var2-v6",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 3883,
+      "created": "2026-12-07T12:53:47"
+    },
+    {
+      "task_id": "bm-var2-v6-2-cee4",
+      "case_id": "v6-2",
+      "group": "b2v",
+      "tag": "var2-v6",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2878,
+      "created": "2026-12-07T12:56:08"
+    },
+    {
+      "task_id": "bm-var2-v7-1-dac1",
+      "case_id": "v7-1",
+      "group": "b2v",
+      "tag": "var2-v7",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 3974,
+      "created": "2026-12-07T13:01:21"
+    },
+    {
+      "task_id": "bm-var2-v7-2-c653",
+      "case_id": "v7-2",
+      "group": "b2v",
+      "tag": "var2-v7",
+      "verdict_old": "通过",
+      "verdict": "兜底",
+      "chars": 99,
+      "created": "2026-12-07T13:03:16"
+    },
+    {
+      "task_id": "bm-var2-v8-1-786d",
+      "case_id": "v8-1",
+      "group": "b2v",
+      "tag": "var2-v8",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2017,
+      "created": "2026-12-07T13:06:34"
+    },
+    {
+      "task_id": "bm-var2-v8-2-800f",
+      "case_id": "v8-2",
+      "group": "b2v",
+      "tag": "var2-v8",
+      "verdict_old": "通过",
+      "verdict": "通过",
+      "chars": 2481,
+      "created": "2026-12-07T13:08:49"
+    }
+  ]
+}

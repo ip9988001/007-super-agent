@@ -60,6 +60,28 @@ type Config struct {
 	// 2026-11-19 用户授权放开当日上限跑第 23 步验收：测试机 .env 临时
 	// 设 3000（¥3.00），验收完删掉该行并重启，恢复默认 500。
 	ForgeDailyBudgetMilli int64
+	// Mode 是运行档位：unrestricted（默认，全功能）或 safe（普通）。
+	Mode string
+	// Rewrite 是入口改写档位：off / auto（默认，三级自动升级）/ on（全部调模型）。
+	Rewrite string
+	// RewriteModel 控制 auto 档第 3 级是否允许调模型（默认 true）。
+	RewriteModel bool
+	// Tier0 是确定性前缀直出开关（默认 on）：前缀唯一命中时直接裸跑工具、
+	// 不调模型（0 token）。只在 MODE=unrestricted 下生效；safe 档一律关。
+	// .env 写 TIER0=off 可关。
+	Tier0 bool
+	// Tier0Audit 控制 /audit 是否走前缀直出（默认 on）。/audit 在本机是
+	// 降级跑（本地规则快照缺失时回落外网 semgrep registry），需要单独关的
+	// 时候写 TIER0_AUDIT=off。
+	Tier0Audit bool
+	// Route 是本地优先路由开关（默认 on）：自然语言别名归一成前缀、
+	// 需要判断的前缀加「指名能力」外壳。只在 MODE=unrestricted 下生效。
+	// .env 写 ROUTE=off 可关。
+	Route bool
+	// Direct 是「直接答」近路开关（默认 on）：闲聊/短问走 slim 前缀，
+	// 不装工具清单与宪法。只在 MODE=unrestricted 下生效；safe 档一律关。
+	// .env 写 DIRECT=off 可关。
+	Direct bool
 }
 
 // Defaults 返回带默认值的配置。
@@ -73,6 +95,13 @@ func Defaults() *Config {
 		Debounce:              3 * time.Second,
 		MaxPending:            100,
 		ForgeDailyBudgetMilli: 500,
+		Mode:                  "unrestricted",
+		Rewrite:               "auto",
+		RewriteModel:          true,
+		Tier0:                 true,
+		Direct:                true,
+		Tier0Audit:            true,
+		Route:                 true,
 		Shadow:                false,
 		BackupEnabled:         false,
 		BackupRepo:            "ip9988001/super-agent-007",
@@ -117,6 +146,30 @@ func Load() (*Config, error) {
 	set("WORKER_MODEL", &cfg.WorkerModel)
 	set("DATA_DIR", &cfg.DataDir)
 	set("LISTEN_ADDR", &cfg.ListenAddr)
+	// MODE 可选：不写则用默认全功能；写 safe 切普通模式。
+	if v, ok := kv["MODE"]; ok && strings.TrimSpace(v) != "" {
+		cfg.Mode = strings.TrimSpace(v)
+	}
+	if v, ok := kv["REWRITE"]; ok && strings.TrimSpace(v) != "" {
+		cfg.Rewrite = strings.ToLower(strings.TrimSpace(v))
+	}
+	if v, ok := kv["REWRITE_MODEL"]; ok {
+		cfg.RewriteModel = strings.ToLower(strings.TrimSpace(v)) != "off"
+	}
+	// TIER0 / DIRECT 两个开关：不写走默认 on，写 off 才关。
+	// 与 MODE 的正交关系：开关开着但 MODE=safe 时仍然不生效（见 main.handleInner）。
+	if v, ok := kv["TIER0"]; ok {
+		cfg.Tier0 = strings.ToLower(strings.TrimSpace(v)) != "off"
+	}
+	if v, ok := kv["DIRECT"]; ok {
+		cfg.Direct = strings.ToLower(strings.TrimSpace(v)) != "off"
+	}
+	if v, ok := kv["TIER0_AUDIT"]; ok {
+		cfg.Tier0Audit = strings.ToLower(strings.TrimSpace(v)) != "off"
+	}
+	if v, ok := kv["ROUTE"]; ok {
+		cfg.Route = strings.ToLower(strings.TrimSpace(v)) != "off"
+	}
 	if v, ok := kv["MERGE_WINDOW_S"]; ok {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			cfg.MergeWindow = time.Duration(n) * time.Second

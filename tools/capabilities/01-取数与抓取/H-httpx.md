@@ -1,3 +1,6 @@
+> 路径校准 2026-12-04：本文里的路径已按 007 本机（/root/super-agent-007）改过；标注 ⟨本机无: …⟩ 的是三号专有、本机没有的组件。
+> 「实际效果／坑」段落里的进程名、行号、耗时来自三号实测，**尚未在 007 重测**，引用时以本机实跑为准。
+
 # httpx（CLI）
 ## 一句话
 ✅ 本机 httpx 0.28.1 **可用**，但必须绕开 env 代理。病因：HTTP_PROXY / HTTPS_PROXY 指向 http://127.0.0.1:43117（llmtrim MITM），httpx 经该代理访问普通站点时 URL 解析畸形，报 `Invalid port ':'`。实测 `httpx.get(url, trust_env=False)` 直接 200。用法：httpx 请求一律加 `trust_env=False`，或在脚本里 unset HTTP_PROXY/HTTPS_PROXY。curl 不需要处理，因为它对畸形代理更宽容。
@@ -25,7 +28,7 @@ httpx https://httpbin.org/get | sed -n '/^{/,$p' | jq .   # 管道里剥头
 
 ## 坑
 - 别再对着 `--version` 找版本：这 CLI 天生没有；查版本用 `uv tool list` / `pip show httpx`。
-- 别用 `pip` 装（系统 python 要 `--break-system-packages`、容器重建会回滚）；用 `uv tool install`，实体在 `/data/tools/uv-tools/httpx/`。
+- 别用 `pip` 装（系统 python 要 `--break-system-packages`、容器重建会回滚）；用 `uv tool install`，实体在 `/root/.local/share/uv/tools`。
 - 管道解析 JSON 必须先剥头或 `--download` 落盘，没有第三种开关。
 - `--download` 的进度条会打出诡异 `400/0 bytes`，不影响文件内容。
 - 它只管发请求，解析 HTML/JSON 仍靠 jq / python。

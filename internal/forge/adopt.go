@@ -1,6 +1,7 @@
 package forge
 
 import (
+	"007-super-agent/internal/prompt"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -14,24 +15,8 @@ import (
 	"time"
 )
 
-// installPromptHead 是安装方案生成的冻结提示词：模型读 README，
+// prompt.Get("20_forge_install") 是安装方案生成的冻结提示词：模型读 README，
 // 输出如何把上游工具装进 staging（只输出 JSON）。
-const installPromptHead = `你是 007 的锻造安装员。根据下面的候选仓库信息与 README，输出一个安装方案，只输出一个 JSON 对象，不要任何解释、不要 markdown 代码围栏。
-字段：
-{"method":"raw/pip/npm",
- "files":["raw 方式时要下载的仓库相对路径（按序试错，第一个下载成功的即为入口；如 [\"src/tool.py\",\"tool.py\",\"main.py\"]）"],
- "package":"pip/npm 方式时的包名（如 requests-tool）",
- "entry":"安装后 staging 里的入口文件名（如 cli.py 或 node_modules/.bin/tool）",
- "wrapper":"包装分支时 ≤50 行的包装脚本完整内容（采用分支填空串）；包装脚本只做参数翻译与调用，不重写功能",
- "risk_level":"low/medium/high（low=纯只读本地计算；medium=本地文件写或低成本外部只读 API；high=删文件/发消息/花钱/改系统配置/Go 编译）",
- "category":"9 大类之一（fetch/code/seo/design/security/runtime/media/ops/memory）",
- "subcategory":"该大类的子类",
- "offline_capable":true/false（工具核心功能是否离线可跑；离线可跑的 staging 强制断网试跑）}
-硬规则：
-- method 只能是 raw/pip/npm；二进制 Release 资产不在 V1 采用范围——若只能下二进制，method 填 raw 且 files 为空，entry 为空串（流水线会据此转自造）；
-- 不要编造不存在的文件名或包名；README 里没写清楚的，method 填 raw 且 files 只列 README 里明确出现的文件；
-- wrapper 超过 50 行就不要写 wrapper，entry 为空串（流水线转自造）；
-- 许可为 GPL/AGPL/LGPL/MPL 的候选：只能独立 CLI 进程调用，绝不把源码抄进公开库——安装方式必须是 raw 下载独立脚本或 pip/npm 装包，entry 指向独立进程。`
 
 // InstallPlan 是安装方案的模型输出。
 type InstallPlan struct {
@@ -122,7 +107,7 @@ func (p *Pipeline) adoptOrWrap(ctx context.Context, taskID string, gap Gap, tr *
 	fmt.Fprintf(&tail, "缺口：%s\n候选：%s（运行需求 %s）stars=%d 许可=%s 最后提交=%s\n分流结论：%s（%s）\n",
 		gap.TaskText, cand.FullName, cand.RuntimeNeed, cand.Stars, cand.License, cand.LastCommit, decision.Branch, decision.Reason)
 	fmt.Fprintf(&tail, "README（截断前 8000 字）：\n%s\n", firstRunes(readme, 8000))
-	reply, err := p.callModel(ctx, taskID, installPromptHead, tail.String())
+	reply, err := p.callModel(ctx, taskID, prompt.Get("20_forge_install"), tail.String())
 	if err != nil {
 		_ = p.Store.UpdateGapStatus(gap.GapID, "pending")
 		return err

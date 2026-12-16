@@ -1,5 +1,6 @@
 #!/bin/bash
-out=/data/state/link/inventory
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+out="$ROOT/data/state/inventory"
 mkdir -p "$out"
 f="$out/raw-$(date +%Y%m%d-%H%M).txt"
 {
@@ -11,11 +12,10 @@ echo "disk: $(df -h /data | tail -1 | awk '{print $2" total / "$4" free"}')"
 echo "node $(node -v) | python $(python3 -V 2>&1 | cut -d' ' -f2)"
 echo
 echo "## 网关路由"
-grep -oE "cmd === '/[a-z-]+'" /data/bot-gateway.js | grep -oE "/[a-z-]+" | sort -u | tr '\n' ' '
+grep -oE "cmd === '/[a-z-]+'" /root/wecom-aibot-conn/bridge.py | grep -oE "/[a-z-]+" | sort -u | tr '\n' ' '
 echo
 echo
-echo "## /data/bin"
-ls -1 /data/bin | tr '\n' ' '
+echo "## /data/bin（本机无）"
 echo
 echo
 echo "## /data/tools（一层）"
@@ -30,7 +30,7 @@ echo "## npm 全局"
 npm ls -g --depth=0 2>/dev/null | tail -n +2 | sed 's/^[├└─│ ]*//'
 echo
 echo "## workspace 仓库"
-for d in /data/workspace/*/; do [ -d "$d" ] && echo "- $(basename "$d") :: $(du -sh "$d" 2>/dev/null | cut -f1)"; done
+for d in "$ROOT"/tools/*/; do [ -d "$d" ] && echo "- $(basename "$d") :: $(du -sh "$d" 2>/dev/null | cut -f1)"; done
 echo
 echo "## skills（name :: description 前 90 字）"
 for s in /root/.agents/skills/*/ /root/.pi/agent/skills/*/; do

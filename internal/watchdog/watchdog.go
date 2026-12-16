@@ -114,8 +114,15 @@ type CheckResult struct {
 	Broken  []BrokenEntry
 }
 
-// sopMarkers 是 L3 固定四节里 SOP 的三要素。
-var sopMarkers = []string{"输入", "步骤", "验收"}
+// sopMarkers 是 L3 固定五节（一句话 / 何时用 / 怎么调 / 来源 / 验收）里
+// SOP 的三要素。
+//
+// 2026-12-07 修：旧值 {"输入","步骤","验收"} 是更早的三节模板，现网 131 个
+// L3 里「输入」「步骤」各只出现 1 次（且都在正文举例里），于是 105 条
+// available 全部被判 broken——105/105 全坏、每天 4 次假警报。现网模板
+// （internal/registry/registry.go l3Content）实际写的是「何时用 / 怎么调 / 验收」，
+// 131/131 全都有。
+var sopMarkers = []string{"何时用", "怎么调", "验收"}
 
 // CheckRegistry 体检总账：逐条核对真身（entry_point 存在、探针通过、
 // L3 的 SOP 三要素齐全）。坏条目只写一行汇总回执进 execution_ledger

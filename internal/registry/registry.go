@@ -79,13 +79,15 @@ type Entry struct {
 	LastVerifiedAt string         `json:"last_verified_at"`
 	SourceFile     string         `json:"source_file"`
 	OneLiner       string         `json:"one_liner"`
-	VerifiedBasis  string         `json:"verified_basis"`
-	Note           string         `json:"note"`
-	Forged         bool           `json:"forged,omitempty"`
-	Experimental   bool           `json:"experimental,omitempty"`
-	BlueprintID    string         `json:"blueprint_id,omitempty"`
-	Risk           string         `json:"risk,omitempty"`
-	PrivateCLIOnly bool           `json:"private_cli_only,omitempty"`
+	// WhenToUse 是"什么任务该用它"的中文场景标签（脚本扫描 + LLM 生成）。
+	WhenToUse      string `json:"when_to_use,omitempty"`
+	VerifiedBasis  string `json:"verified_basis"`
+	Note           string `json:"note"`
+	Forged         bool   `json:"forged,omitempty"`
+	Experimental   bool   `json:"experimental,omitempty"`
+	BlueprintID    string `json:"blueprint_id,omitempty"`
+	Risk           string `json:"risk,omitempty"`
+	PrivateCLIOnly bool   `json:"private_cli_only,omitempty"`
 }
 
 type registryFile struct {
@@ -553,16 +555,47 @@ func (rg *Registry) persist() error {
 
 // l3Content 给一条锻造工具生成最小 L3 文件（≤1600 字符，供 Load 的
 // L3 对应校验与人查阅）。非锻造条目不走这里。
-func l3Content(e Entry) string {
+func l3Content(dataDir string, e Entry) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# %s\n\n## 一句话\n%s\n\n", e.ToolID, e.OneLiner)
-	fmt.Fprintf(&b, "## 怎么调\n入口：`%s`\n\n", e.EntryPoint)
+	if e.WhenToUse != "" {
+		fmt.Fprintf(&b, "## 何时用\n%s\n\n", e.WhenToUse)
+	}
+	// 「怎么调」优先取 capabilities md 的真实命令示例（只写入口会让模型瞎猜参数）。
+	if method := readCapabilityMethods(dataDir, e); method != "" {
+		fmt.Fprintf(&b, "## 怎么调\n%s\n\n", method)
+	} else {
+		fmt.Fprintf(&b, "## 怎么调\n入口：`%s`\n\n", e.EntryPoint)
+	}
 	fmt.Fprintf(&b, "## 来源\n锻造注册（蓝图 %s，风险 %s）。\n\n", e.BlueprintID, e.Risk)
 	fmt.Fprintf(&b, "## 验收\n退出码 0 为成功；失败返回 code 与 stderr 头 600 字。\n")
 	if e.PrivateCLIOnly {
 		b.WriteString("\n> private-cli-only：GPL/AGPL 独立 CLI 工具，公开打包自动跳过。\n")
 	}
 	return b.String()
+}
+
+// readCapabilityMethods 从 capabilities md 里取「## 怎么调」段（到下一个 ## 为止）。
+func readCapabilityMethods(dataDir string, e Entry) string {
+	src := strings.TrimPrefix(e.SourceFile, "CAPABILITIES/")
+	if src == "" || strings.HasPrefix(src, "forge:") || strings.HasPrefix(src, "auto-scan:") {
+		return ""
+	}
+	root := filepath.Join(filepath.Dir(dataDir), "tools", "capabilities")
+	data, err := os.ReadFile(filepath.Join(root, src))
+	if err != nil {
+		return ""
+	}
+	s := string(data)
+	i := strings.Index(s, "## 怎么调")
+	if i < 0 {
+		return ""
+	}
+	rest := s[i+len("## 怎么调"):]
+	if j := strings.Index(rest, "\n## "); j >= 0 {
+		rest = rest[:j]
+	}
+	return strings.TrimSpace(rest)
 }
 
 // AddEntry 注册一条新工具（第 23 步锻造用）：内存 + registry.json +
@@ -584,7 +617,7 @@ func (rg *Registry) AddEntry(e Entry) error {
 	}
 	// 先写 L3 文件（失败则内存不动）；再更新内存；最后落盘 registry.json。
 	l3Path := filepath.Join(rg.dataDir, "index", "L3", e.ToolID+".md")
-	content := l3Content(e)
+	content := l3Content(rg.dataDir, e)
 	if n := len([]rune(content)); n > MaxL3Runes {
 		return fmt.Errorf("%w: L3 %s has %d runes, cap %d", ErrLimitExceeded, e.ToolID, n, MaxL3Runes)
 	}
@@ -609,6 +642,36 @@ func (rg *Registry) AddEntry(e Entry) error {
 		return err
 	}
 	return nil
+}
+
+// UpdateEntry 更新一条工具（保留顺序；先写 L3 再落盘，失败不脏内存）。
+func (rg *Registry) UpdateEntry(e Entry) error {
+	if err := validateEntry(&e); err != nil {
+		return err
+	}
+	rg.mu.Lock()
+	defer rg.mu.Unlock()
+	idx := -1
+	for i := range rg.entries {
+		if rg.entries[i].ToolID == e.ToolID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return fmt.Errorf("%w: tool_id %q 不存在", ErrInvalidRegistry, e.ToolID)
+	}
+	l3Path := filepath.Join(rg.dataDir, "index", "L3", e.ToolID+".md")
+	content := l3Content(rg.dataDir, e)
+	if n := len([]rune(content)); n > MaxL3Runes {
+		return fmt.Errorf("%w: L3 %s has %d runes, cap %d", ErrLimitExceeded, e.ToolID, n, MaxL3Runes)
+	}
+	if err := os.WriteFile(l3Path, []byte(content), 0o600); err != nil {
+		return fmt.Errorf("registry update %q: 写 L3 失败: %w", e.ToolID, err)
+	}
+	rg.entries[idx] = e
+	rg.byID[e.ToolID] = &rg.entries[idx]
+	return rg.persist()
 }
 
 // RemoveEntry 从注册表摘掉一条工具（第 23 步隔离用）：内存 +
@@ -795,8 +858,15 @@ func ProbeEntry(e Entry) error {
 		}
 		first := strings.Fields(ep)[0]
 		if strings.Contains(first, "/") {
-			if _, err := os.Stat(first); err != nil {
+			info, err := os.Stat(first)
+			if err != nil {
 				return fmt.Errorf("registry probe: entry_point %q 不存在: %v", first, err)
+			}
+			// 2026-12-04：存在不等于能跑。cli 的绝对路径必须是可执行文件，
+			// 否则执行器 exec 直接 permission denied——探针放过就是假 verified
+			// （cap-code-ghidra 之前 entry_point 写错、路径不存在也标了 verified）。
+			if info.IsDir() || info.Mode()&0111 == 0 {
+				return fmt.Errorf("registry probe: entry_point %q 不可执行（mode %s）", first, info.Mode())
 			}
 			return nil
 		}

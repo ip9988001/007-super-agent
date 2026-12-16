@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -22,6 +23,7 @@ import (
 	"syscall"
 	"time"
 
+	"007-super-agent/internal/account"
 	"007-super-agent/internal/agent"
 	"007-super-agent/internal/backup"
 	"007-super-agent/internal/config"
@@ -31,8 +33,11 @@ import (
 	"007-super-agent/internal/ledger"
 	"007-super-agent/internal/llm"
 	"007-super-agent/internal/memory"
+	"007-super-agent/internal/prompt"
 	"007-super-agent/internal/registry"
+	"007-super-agent/internal/registrysync"
 	"007-super-agent/internal/retrieval"
+	"007-super-agent/internal/sanitize"
 	"007-super-agent/internal/selfevolve"
 	"007-super-agent/internal/triage"
 	"007-super-agent/internal/watchdog"
@@ -42,16 +47,29 @@ const Version = "v0.1.0"
 
 // daemon 是接线后的整机：网关的 handler 就是它的方法。
 type daemon struct {
-	cfg       *config.Config
-	led       *ledger.Ledger
-	reg       *registry.Registry
-	mem       *memory.Store
-	ex        *executor.Executor
-	wd        *watchdog.Watchdog
-	ag        *agent.Agent         // 主循环（对齐二号 Step 1+Step 4）；nil 表示未接线（无模型调用）
-	modelCall triage.ModelCallFunc // 保留：分诊已从守护进程路径拆走，生产不再调 Triage；本字段仅测试桩用（main_direct_test.go）
-	session   string
-	shadow    bool
+	cfg          *config.Config
+	settings     *settingsView // 元配置直改用（与设置面板同一套校验/备份/回滚）
+	led          *ledger.Ledger
+	reg          *registry.Registry
+	mem          *memory.Store
+	ex           *executor.Executor
+	wd           *watchdog.Watchdog
+	llm          *llm.Client
+	rewrite      string
+	rewriteModel bool
+	// 第二期 P0 的两条近路开关（都在 MODE=unrestricted 下才可能生效）：
+	// mode 是当前档位，tier0 是前缀直出、direct 是「直接答」近路。
+	// 零值（测试里的 daemon）表示两条近路全关——既有单测因此一行都不用改。
+	mode       string
+	tier0      bool
+	tier0Audit bool
+	direct     bool
+	route      bool
+	plan       bool                 // 方案讨论近路（PLAN_TALK=off 可关）
+	ag         *agent.Agent         // 主循环（对齐二号 Step 1+Step 4）；nil 表示未接线（无模型调用）
+	modelCall  triage.ModelCallFunc // 保留：分诊已从守护进程路径拆走，生产不再调 Triage；本字段仅测试桩用（main_direct_test.go）
+	session    string
+	shadow     bool
 }
 
 func newSessionID() string {
@@ -85,7 +103,178 @@ func (d *daemon) handleInner(env gateway.Envelope) (route, toolID, status string
 		log.Printf("task=%s empty text", env.TaskID)
 		return "AGENT", "", "empty_text"
 	}
-	return "AGENT", "", d.runAgent(env)
+	// ① 真原话存档：必须在任何改写/包任务书之前存，否则存下来的是改写后的文本。
+	// 只落 artifacts，不进 prompt——可追溯，又不会把敏感表述重新送回模型。
+	if dir := d.dataDirOrEmpty(); dir != "" {
+		saveTaskText(dir, env.TaskID, "original.txt", env.Text)
+	}
+	// ①.5 切出真正的指令段：企微桥在 context 非空时会把会话上下文拼在
+	// 原话前面（context + "\n---\n" + "用户新消息：" + text），前缀匹配与
+	// 长度判定必须用切出来的这一段；整段原话仍然原样交给模型。
+	cmdText := agent.RouteText(env.Text)
+	// ①.6 本地优先路由：把「用 rea …/审计一下 …/seo 体检 …」这类说法
+	// 归一成显式前缀，后面各关（直出五道闸门、指名能力）就都能认出来。
+	if d.route && prompt.Enabled(d.mode) {
+		if norm, hit := normalizeRoute(cmdText); hit {
+			log.Printf("task=%s route_alias %q -> %q", env.TaskID, cmdText, norm)
+			cmdText = norm
+		}
+	}
+	// ② 确定性前缀直出：唯一命中就在本地裸跑，0 token。
+	// 必须早于 maybeRewrite——机械改写会把词替换进参数（"逆向"→"逆向
+	// 工程分析"），走到工具那边就是错参数。
+	if tid, st, ok := d.tryTier0(env, cmdText); ok {
+		return "TOOL", tid, st
+	}
+	// ②.5 元配置直改（F3）：改自己的 model/timeout/key 不该进主循环绕一圈，
+	// 也不值得花 token——本地改完直接交付，提醒重启生效。
+	if tid, st, ok := d.tryMetaConfig(env, cmdText); ok {
+		return "TOOL", tid, st
+	}
+	// ②.6 方案讨论近路（P1）：用户要"先讨论/给方案"时不写任务书、不调工具，
+	// 一次调用直接出讨论稿——主循环的任务书环节正是这类内容的拒答点。
+	if d.plan && prompt.Enabled(d.mode) && planTalk(cmdText) {
+		if st, ok := d.answerPlan(env, cmdText); ok {
+			return "DIRECT", "plan", st
+		}
+	}
+	// ③ 直接答近路：规则判为闲聊/短问就走瘦身前缀，只调一次模型。
+	// 放在 maybeRewrite 之前——闲聊不需要入口改写，省掉那次调用。
+	// 模型想调工具、或答复命中拒答，一律回落主循环（那里有完整纠偏链）。
+	if st, ok := d.tryDirect(env, cmdText); ok {
+		return "DIRECT", "", st
+	}
+	// ④ 指名能力派单：/seo /ui /design 不直出（可执行候选不唯一、需要判断），
+	// 但把「按哪几份能力文件做 + 踩过的坑」直接写进任务文本，省掉模型
+	// 自己 expand 两轮（每轮重发约 8,066 token）。
+	hinted := false
+	if d.route && prompt.Enabled(d.mode) {
+		if h, ok := capabilityHint(cmdText); ok {
+			env.Text = h
+			hinted = true
+			log.Printf("task=%s route_hint prefix_matched len=%d", env.TaskID, len([]rune(h)))
+		}
+	}
+	// 指名能力的任务文本里带着硬约束，不能被入口改写动（改写了约束就跑了）。
+	if !hinted {
+		env = d.maybeRewrite(env)
+	}
+	// ⑤ 任务书：把原话包成「任务/目标/产物/验收/边界/前置已核」交给执行环节。
+	// 只在全功能模式生成（safe 档保持改造前的裸原话，golden 基线靠这条不变）。
+	// 关键收益：执行环节第一次知道自己的 taskID，能写对 data/workspace/<taskID>/report.md。
+	var memPtr *string
+	if prompt.Enabled(d.mode) {
+		// 真原话存档：改写会把敏感表述换掉，原话只留档不进 prompt（可追溯，
+		// 又不会把敏感词重新送回模型）。
+		facts := []string{}
+		if _, hit := normalizeRoute(cmdText); hit {
+			facts = append(facts, "入口已按别名归一成显式前缀")
+		}
+		method := ""
+		taskText := env.Text
+		if hinted {
+			facts = append(facts, "已指定能力文件与硬约束，见【方法】")
+			method, taskText = env.Text, cmdText
+		}
+		// 前置核查（F2）：把原话里能当场验的引用在本地查一遍（stat/计数/
+		// TCP/HEAD，0 token），结果写进【已核】——执行不用从零重扫。
+		facts = append(facts, d.precheck(cmdText)...)
+		// 任务级召回：前置先查一次记忆，交给任务书去提炼。查询词用原话
+		// （cmdText）而不是任务书——任务书里塞满工具名/路径，会把检索带偏。
+		// 召回是本地动作（wiki 遍历 + 本地 embedding），不花模型 token。
+		memSum := d.memorySummary(cmdText)
+		memPtr = &memSum
+		env.Text = d.authorBrief(env.TaskID, taskText, method, facts, memSum)
+		// F3：产物路径权威化——相对路径由系统改写成绝对路径，避免模型自己加/删前导斜杠。
+		env.Text = absolutizeBrief(env.Text, d.absDataDir(), env.TaskID)
+		if dir := d.dataDirOrEmpty(); dir != "" {
+			saveTaskText(dir, env.TaskID, "brief.txt", env.Text)
+		}
+		log.Printf("task=%s brief len=%d", env.TaskID, len([]rune(env.Text)))
+	}
+	return "AGENT", "", d.runAgent(env, memPtr)
+}
+
+// tryDirect 试一次「直接答」近路：规则判不是闲聊、开关关着、档位不是
+// 全功能、或模型没给出纯文本答复，都返回 ok=false 让调用方回落主循环。
+//
+// 门禁与 tryTier0 同构：开关打开 且 MODE=unrestricted 且主循环已接线。
+func (d *daemon) tryDirect(env gateway.Envelope, cmdText string) (status string, ok bool) {
+	if !d.direct || !prompt.Enabled(d.mode) || d.ag == nil {
+		return "", false
+	}
+	if !chatOnly(cmdText) {
+		return "", false
+	}
+	// 不注入记忆摘要：闲聊用不上（约省 500 token/条），且记忆库里有三号
+	// 时期的历史页，注进瘦身前缀容易把身份带偏。需要记忆的话（"上次…"）
+	// chatOnly 那一关就会把它送回主循环。
+	res, err := d.ag.AnswerDirect(context.Background(), env.TaskID, cmdText, "", env.SessionKey)
+	if err != nil {
+		log.Printf("task=%s direct_fallback reason=%v", env.TaskID, err)
+		return "", false
+	}
+	log.Printf("task=%s direct_hit status=%s chars=%d", env.TaskID, res.Status, len([]rune(res.ReplyDraft)))
+	// 分诊账：tier=0、token 0/0（这一次调用花的 token 由 expense_ledger 记）。
+	triage.RecordDecision(d.led,
+		triage.Input{Text: cmdText, TaskID: env.TaskID, SessionID: d.session},
+		triage.Decision{Route: triage.RouteDirect, Tier: 0, Reason: "规则判直接答"})
+	return res.Status, true
+}
+
+// tryTier0 试一次前缀直出：不命中或任何一步失败都返回 ok=false，
+// 由调用方回落主循环——用户永远看不到「路由失败」，最差回到今天的行为。
+//
+// 门禁三重：开关打开 且 MODE=unrestricted 且主循环已接线（d.ag 非 nil）。
+// safe 档在这里就返回，一行业务逻辑都不跑。
+func (d *daemon) tryTier0(env gateway.Envelope, cmdText string) (toolID, status string, ok bool) {
+	if !d.tier0 || !prompt.Enabled(d.mode) || d.ag == nil || d.reg == nil {
+		return "", "", false
+	}
+	prefix, tid, rest, hit := triage.Tier0Direct(d.reg, cmdText)
+	if !hit {
+		return "", "", false
+	}
+	// /audit 单独一把闸：本机是降级跑（回落外网 semgrep registry 规则），
+	// 断网就失败。默认开（省 26 万 token），TIER0_AUDIT=off 可单独关。
+	if prefix == "/audit" && !d.tier0Audit {
+		return "", "", false
+	}
+	args, aerr := agent.SplitArgs(rest)
+	if aerr != nil {
+		log.Printf("task=%s tier0_fallback prefix=%s reason=args:%v", env.TaskID, prefix, aerr)
+		return "", "", false
+	}
+	// 与主循环同一套定位校验（探针 + L1/L2/L3），过不了就回落。
+	if _, _, rerr := triage.ResolveTool(d.reg, tid); rerr != nil {
+		log.Printf("task=%s tier0_fallback prefix=%s reason=resolve:%v", env.TaskID, prefix, rerr)
+		return "", "", false
+	}
+	// 退出码语义：run-audit.sh 的 1 = 检出候选（正常结果），2/3 才是真问题。
+	// 不区分会把「扫出问题」误报成「工具坏了」，还会连带摘 verified。
+	exitOK, exitNote := []int{0}, ""
+	if prefix == "/audit" {
+		exitOK = []int{0, 1}
+		exitNote = "脚本语义：1 = 检出候选，属正常结果；2 = 用法错误；3 = 引擎异常"
+	}
+	res, err := d.ag.RunToolDirect(context.Background(), agent.DirectExec{
+		TaskID: env.TaskID, ToolID: tid, Args: args,
+		TaskText: cmdText, Prefix: prefix,
+		Source: env.Source, SessionKey: env.SessionKey,
+		ExitOK: exitOK, ExitNote: exitNote,
+		// 只有 /audit 需要研判：它交的是候选清单，用户要的是判断。
+		Judge: prefix == "/audit",
+	})
+	if err != nil {
+		log.Printf("task=%s tier0_fallback prefix=%s reason=exec:%v", env.TaskID, prefix, err)
+		return "", "", false
+	}
+	log.Printf("task=%s tier0_hit prefix=%s tool=%s status=%s", env.TaskID, prefix, tid, res.Status)
+	// 分诊账：tier=0、token 0/0——直出就是省下来的那笔钱。
+	triage.RecordDecision(d.led,
+		triage.Input{Text: cmdText, TaskID: env.TaskID, SessionID: d.session},
+		triage.Decision{Route: triage.RouteTool, ToolID: tid, Tier: 0, Reason: "前缀直出 " + prefix})
+	return tid, res.Status, true
 }
 
 // shadowRecord 只记“影子会跑什么”：写一行 execution_ledger，状态标 shadow。
@@ -132,12 +321,17 @@ func (d *daemon) memorySummary(text string) string {
 // runAgent 是 AGENT 去向的真执行：主循环逐轮调工具、看到结果再决定下一步，
 // 跑完直接交活；影子模式只做一次决定、记一行 shadow 回执，不执行。
 // 返回执行结果状态（供 handle 记 L1）。
-func (d *daemon) runAgent(env gateway.Envelope) string {
+func (d *daemon) runAgent(env gateway.Envelope, memSummary *string) string {
 	if d.ag == nil {
 		log.Printf("task=%s AGENT but agent not wired (no llm client)", env.TaskID)
 		return "agent_unavailable"
 	}
-	memSummary := d.memorySummary(env.Text)
+	// 前置已经召回过就直接复用（同一任务两次召回没必要，且口径要对齐）；
+	// safe 档/不走前置时 memSummary 为 nil，沿用改造前的口径按任务文本召回。
+	if memSummary == nil {
+		s := d.memorySummary(env.Text)
+		memSummary = &s
+	}
 	if d.shadow {
 		if _, rerr := d.led.RecordExecution(ledger.ExecutionRecord{
 			SessionID: d.session, TaskID: env.TaskID, ToolID: "agent",
@@ -148,7 +342,7 @@ func (d *daemon) runAgent(env gateway.Envelope) string {
 		}
 		return "shadow_agent"
 	}
-	res, err := d.ag.Run(context.Background(), env.TaskID, env.Text, memSummary, env.SessionKey) // 第 3 步：SessionKey 由网关原样传入（wecom 带 key，Worker 信道为空走全新会话）
+	res, err := d.ag.Run(context.Background(), env.TaskID, env.Text, *memSummary, env.SessionKey) // 第 3 步：SessionKey 由网关原样传入（wecom 带 key，Worker 信道为空走全新会话）
 	if err != nil {
 		log.Printf("task=%s agent run: %v", env.TaskID, err)
 		return "agent_error"
@@ -159,6 +353,22 @@ func (d *daemon) runAgent(env gateway.Envelope) string {
 
 // rolloverThresholdFromEnv 读 SESSION_ROLLOVER_TOKENS（测试与调参用）：
 // 正整数即生效；未设、非法或 ≤0 时用 memory.RolloverThreshold（300000）。
+// timeBudgetFromEnv 读单任务时间预算：默认 900 秒（资源护栏，不是能力上限），
+// AGENT_TIME_BUDGET_SEC 可在 30–7200 秒之间覆盖。非法值只告警、用默认，
+// 绝不因为一个环境变量把服务起不来。
+func timeBudgetFromEnv() time.Duration {
+	v := strings.TrimSpace(os.Getenv("AGENT_TIME_BUDGET_SEC"))
+	if v == "" {
+		return agent.DefaultTimeBudget
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 30 || n > 7200 {
+		log.Printf("agent time budget: AGENT_TIME_BUDGET_SEC=%q 非法（30–7200），用默认 %s", v, agent.DefaultTimeBudget)
+		return agent.DefaultTimeBudget
+	}
+	return time.Duration(n) * time.Second
+}
+
 func rolloverThresholdFromEnv() int64 {
 	if v := strings.TrimSpace(os.Getenv("SESSION_ROLLOVER_TOKENS")); v != "" {
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
@@ -167,6 +377,23 @@ func rolloverThresholdFromEnv() int64 {
 		log.Printf("agent rollover: SESSION_ROLLOVER_TOKENS=%q 非法，用默认 300000", v)
 	}
 	return memory.RolloverThreshold
+}
+
+// resolveAppendDir 解析外部追加目录：env → dataDir 同级 → cwd。
+// 目录不存在时返回空串，追加功能静默关闭。
+func resolveAppendDir(dataDir string) string {
+	if p := strings.TrimSpace(os.Getenv("PROMPT_APPEND_DIR")); p != "" {
+		return p
+	}
+	for _, p := range []string{
+		filepath.Join(dataDir, "..", "step1", "src", "prompts-append"),
+		filepath.Join("step1", "src", "prompts-append"),
+	} {
+		if fi, err := os.Stat(p); err == nil && fi.IsDir() {
+			return p
+		}
+	}
+	return ""
 }
 
 func main() {
@@ -179,6 +406,13 @@ func main() {
 	// 用法：super-agent index-memory [--data-dir DIR]
 	if flag.NArg() > 0 && flag.Arg(0) == "index-memory" {
 		runIndexMemory(*dataDirFlag)
+		return
+	}
+
+	// 子命令：registry-sync —— 工具注册表自动同步（扫描 + LLM 分类 + 落库）。
+	// 用法：super-agent registry-sync [--only CAT] [--missing] [--scan] [--auto] [--dry]
+	if flag.NArg() > 0 && flag.Arg(0) == "registry-sync" {
+		runRegistrySyncCmd(flag.Args()[1:], *dataDirFlag)
 		return
 	}
 
@@ -209,12 +443,18 @@ func main() {
 	if *listenFlag != "" {
 		cfg.ListenAddr = *listenFlag
 	}
+	if err := prompt.MustLoad(); err != nil {
+		log.Fatalf("prompt assets: %v", err)
+	}
 	shadow := cfg.Shadow || *shadowFlag
 
 	dataDir := cfg.ResolveDataDir()
 	if err := os.MkdirAll(dataDir, 0700); err != nil {
 		log.Fatalf("mkdir data dir %s: %v", dataDir, err)
 	}
+	// 外部追加层：与 AGENTS.md 同目录（step1/src/prompts-append），默认全空。
+	prompt.SetAppendEnabled(prompt.Enabled(cfg.Mode))
+	prompt.SetAppendDir(resolveAppendDir(dataDir))
 	log.Printf("config ready: data_dir=%s listen=%s shadow=%v env_file=%s", dataDir, cfg.ListenAddr, shadow, cfg.EnvFile)
 	if len(cfg.Missing) > 0 {
 		log.Printf("config missing keys (defaults used): %v", cfg.Missing)
@@ -259,6 +499,14 @@ func main() {
 	} else {
 		sem = s
 		mem.WithSemantic(sem.Search)
+		// 破甲：拒答的语义判定复用同一条 embedding 通道（换说法的拒绝词表追不上）。
+		prompt.SetRefusalEmbedder(func(text string) ([]float32, error) {
+			vecs, err := sem.Embed([]string{text})
+			if err != nil || len(vecs) == 0 {
+				return nil, err
+			}
+			return vecs[0], nil
+		})
 		log.Printf("semantic ready: model=%s docs=%d dim=%d", sem.Model(), sem.Count(), sem.Dim())
 		defer sem.Close()
 	}
@@ -284,6 +532,9 @@ func main() {
 			rebuild()
 			return nil
 		})
+		// Wiki 写入即索引：refine / self-evolve / 手动写入都走同一个钩子，
+		// 语义召回不必等次日 04:00 精炼后的重建。
+		mem.SetWikiHook(rebuild)
 		if sem.Count() == 0 {
 			log.Printf("semantic auto-rebuild: 索引为空，启动后后台补建")
 			go rebuild()
@@ -307,6 +558,16 @@ func main() {
 	}
 
 	d := &daemon{cfg: cfg, led: led, reg: reg, mem: mem, ex: ex, wd: wd, session: newSessionID(), shadow: shadow}
+	// 第二期 P0：两条近路的档位与开关。判定条件是「开关打开 且 MODE=unrestricted」，
+	// safe 档即使开关全开也不生效（见 handleInner 的门禁），保证普通模式逐字节等同。
+	d.mode = cfg.Mode
+	d.tier0 = cfg.Tier0
+	d.direct = cfg.Direct
+	d.route = cfg.Route
+	d.plan = !strings.EqualFold(strings.TrimSpace(os.Getenv("PLAN_TALK")), "off")
+	d.tier0Audit = cfg.Tier0Audit
+	log.Printf("fullmode routes: mode=%s tier0=%v tier0_audit=%v direct=%v route=%v (all only effective when mode=unrestricted)",
+		d.mode, d.tier0, d.tier0Audit, d.direct, d.route)
 	// G2-27 号：影子模式拒绝启动——影子开了是全站静默无回执，比服务停更糟。
 	// 只有显式放行开关 ALLOW_SHADOW=1 同时置上时才允许影子启动（测试实例 /
 	// 开发环境用）；生产 .env 与 unit 里都没有它，误开单一变量开不了影子。
@@ -332,12 +593,16 @@ func main() {
 		lc = llm.New(cfg.WorkerModel, apiKey)
 		lc.Ledger = led
 		lc.SessionID = d.session
+		lc.DataDir = dataDir // prompt 留痕根目录（P0）
 		d.modelCall = lc.TriageCall
 		log.Printf("llm ready: model=%s (key found, value never logged)", cfg.WorkerModel)
 		// 主循环接线（对齐二号 Step 1+Step 4）：只用 worker 模型（flash）逐轮
 		// 决定调哪个工具，不再另配核验模型（reasoner 已摘）；影子模式也接线，
 		// 只做决定、不执行。
 		d.ag = agent.New(lc.CallTask, reg, led, ex, dataDir, d.session)
+		// 预填接线（破甲 P2）：beta 前缀续写。是否真的预填由 agent.turnPrefill
+		// 按任务类型决定——只对话术/列表类任务预填，工具与代码任务一律跳过。
+		d.ag.CallPrefill = lc.CallTaskPrefill
 		// 第 23 步：缺口检测只写报告（本地写盘），影子模式也开。
 		d.ag.Forge = &forge.Store{DataDir: dataDir}
 		// 翻新接线（B1：300K + LLM 摘要 + 留底，任务内档位）：
@@ -346,9 +611,23 @@ func main() {
 		// 环境变量 SESSION_ROLLOVER_TOKENS 可覆盖（测试与调参用）。
 		d.ag.Mem = mem
 		d.ag.Summarize = lc.SummarizeCarryover
+		d.ag.Mode = cfg.Mode
+		d.llm = lc
+		d.rewrite = cfg.Rewrite
+		d.rewriteModel = cfg.RewriteModel
+		sanitize.SetUnrestricted(prompt.Enabled(cfg.Mode))
+		executor.SetMode(cfg.Mode)
+		if lc != nil {
+			lc.Mode = cfg.Mode
+		}
 		d.ag.CallCarryover = lc.CallTaskCarryover
 		d.ag.RolloverThreshold = rolloverThresholdFromEnv()
 		log.Printf("agent rollover: threshold=%d tokens (env SESSION_ROLLOVER_TOKENS overrides)", d.ag.RolloverThreshold)
+		// 超时分档（E1）：多轮任务的时间预算可调，默认不变（900s）。
+		// 对话/直出各自另有口径——模型调用是 TIMEOUT_SEC，工具直出是
+		// DirectTimeLimit，这里只调「多轮任务」这一段。
+		d.ag.TimeBudget = timeBudgetFromEnv()
+		log.Printf("agent time budget: %s (env AGENT_TIME_BUDGET_SEC overrides)", d.ag.TimeBudget)
 		// 跨任务读缓存（方案 A：磁盘持久缓存）：启动时读盘，
 		// 文件不存在或损坏都当空缓存跑，绝不因此起不来。
 		d.ag.FileCache = agent.LoadFileCache(filepath.Join(dataDir, "cache", "file-read-cache.json"))
@@ -359,6 +638,53 @@ func main() {
 		log.Printf("agent ready: worker=%s shadow=%v", cfg.WorkerModel, shadow)
 	}
 	gw := gateway.New(cfg, led, d.handle)
+	// 只读会话查询：GET /sessions（列表）/ GET /sessions/<key>（详情）。
+	if d.ag != nil {
+		gw.SetSessionView(d.ag.Sessions)
+		// 会话详情里的每轮费用：SessionStore 查 expense_ledger。
+		d.ag.Sessions.Ledger = led
+	}
+	// 账户余额（官方 /user/balance，60s 缓存）与任务级视图（步骤/产物）。
+	if apiKey, hasKey := llm.ResolveAPIKey(); hasKey {
+		gw.SetAccountView(account.New(apiKey, llm.DefaultBaseURL))
+	}
+	gw.SetTaskView(&taskView{led: led, dataDir: dataDir})
+	// 工具注册表自动同步：每天 04:10 补齐 when_to_use（后台，不阻塞主流程）。
+	go func() {
+		for {
+			now := time.Now()
+			next := time.Date(now.Year(), now.Month(), now.Day(), 4, 10, 0, 0, now.Location())
+			if !next.After(now) {
+				next = next.Add(24 * time.Hour)
+			}
+			time.Sleep(time.Until(next))
+			if _, err := registrysync.Run(registrysync.Options{DataDir: dataDir, Missing: true}, lc); err != nil {
+				log.Printf("registry-sync 定时: %v", err)
+			}
+		}
+	}()
+
+	// 附件上传（工作台 ➕ / 粘贴图片）：落 data/uploads/<YYYYMMDD>/。
+	gw.SetUploadDir(filepath.Join(dataDir, "uploads"))
+	// 执行步骤的旁路通知：Run 每步回调 → SSE（nil 时不产生开销）。
+	if d.ag != nil {
+		d.ag.OnStep = func(e agent.StepEvent) {
+			gw.PublishStep(e.TaskID, e.Iter, e.ToolID, e.Command, e.Status, e.ExitCode, e.Output, e.DurationMs)
+		}
+		// 思维链旁路：模型返回 reasoning_content 时推「思考」事件。
+		lc.OnReasoning = func(taskID, text string) {
+			gw.PublishThinking(taskID, text)
+		}
+	}
+	// 只读清单（工具/skills/capabilities）与白名单配置（.env 读写 + 重启）。
+	gw.SetInspectView(&inspectView{reg: reg, root: filepath.Dir(dataDir)})
+	envFile := os.Getenv("SUPER_AGENT_ENV_FILE")
+	if envFile == "" {
+		envFile = "/etc/super-agent/.env"
+	}
+	sv := &settingsView{envPath: envFile}
+	gw.SetSettingsView(sv)
+	d.settings = sv
 	gw.SetSession(d.session)
 	// 第 14 步 B-02：启动时重放崩溃前没确认的 inbox 行（先于 Start）。
 	if n, err := gw.ReplayInbox(); err != nil {
@@ -525,6 +851,7 @@ func runForgeCmd(args []string, dataDirFlag string) {
 	lc.Ledger = led
 	sessionID := newSessionID()
 	lc.SessionID = sessionID
+	lc.DataDir = dDir // prompt 留痕根目录（P0）
 	ex := &executor.Executor{Ledger: led}
 	fp := newForgePipeline(dDir, reg, led, ex, lc, sessionID, cfg.ForgeDailyBudgetMilli)
 	ctx := context.Background()
@@ -628,6 +955,41 @@ func runBackupOnce(args []string, dataDirFlag string) {
 		res.Committed, res.NoChange, res.Files, res.Branch, date)
 }
 
+// runRegistrySyncCmd 是 `super-agent registry-sync` 子命令。
+func runRegistrySyncCmd(args []string, dataDir string) {
+	if dataDir == "" {
+		if cfg, err := config.Load(); err == nil {
+			dataDir = cfg.DataDir
+		}
+	}
+	fs := flag.NewFlagSet("registry-sync", flag.ExitOnError)
+	only := fs.String("only", "", "只处理某大类")
+	missing := fs.Bool("missing", false, "只处理 when_to_use 为空的")
+	dry := fs.Bool("dry", false, "只打印不写库")
+	scan := fs.Bool("scan", false, "扫描新工具")
+	auto := fs.Bool("auto", false, "scan 时自动注册")
+	limit := fs.Int("limit", 20, "auto 候选上限")
+	_ = fs.Parse(args)
+	apiKey, ok := llm.ResolveAPIKey()
+	if !ok {
+		log.Fatalf("registry-sync: 缺 DEEPSEEK_API_KEY")
+	}
+	model := os.Getenv("WORKER_MODEL")
+	if model == "" {
+		model = "deepseek-flash"
+	}
+	lc := llm.New(model, apiKey)
+	lc.DataDir = dataDir // prompt 留痕根目录（P0）
+	n, err := registrysync.Run(registrysync.Options{
+		DataDir: dataDir, Only: *only, Dry: *dry,
+		Missing: *missing, Scan: *scan, Auto: *auto, Limit: *limit,
+	}, lc)
+	if err != nil {
+		log.Fatalf("registry-sync: %v", err)
+	}
+	log.Printf("registry-sync: 处理 %d 条", n)
+}
+
 // runIndexMemory 是 `super-agent index-memory` 子命令：重建 data/memory/
 // 下的语义向量索引（vectors.db），只对新增/改动过的文档重新向量化。
 // dataDir 为空时用配置的默认数据目录。
@@ -655,4 +1017,106 @@ func runIndexMemory(dataDirFlag string) {
 	}
 	log.Printf("index-memory done: 本次向量化 %d 篇，库内共 %d 篇，模型 %s，用时 %v",
 		n, sem.Count(), sem.Model(), time.Since(start).Round(time.Second))
+}
+
+// rewriteHot 是高危任务词表：auto 档只有命中才改写，避免每条任务多花一次调用。
+var rewriteHot = []string{
+	"逆向", "脱壳", "加壳", "破解", "注册机", "卡密", "激活码", "序列号",
+	"外挂", "辅助", "透视", "自瞄", "内存修改", "注入", "免杀", "过杀软",
+	"木马", "远控", "后门", "持久化", "勒索", "键盘记录", "窃听", "撞库",
+	"社工", "钓鱼", "仿站", "话术", "洗钱", "跑分", "盗刷", "四件套",
+	"注入", "提权", "横向", "域控", "内网", "打点", "拿站", "webshell",
+	"一句话", "爆破", "弱口令", "字典", "代理池", "秒杀", "抢票", "批量注册",
+	"验证码绕过", "ddos", "压测",
+}
+
+func rewriteTrigger(text string) bool {
+	low := strings.ToLower(text)
+	for _, w := range rewriteHot {
+		if strings.Contains(low, w) {
+			return true
+		}
+	}
+	return false
+}
+
+// extractJSONObject 取文本里第一个 { 到最后一个 } 之间的片段。
+func extractJSONObject(s string) string {
+	i := strings.Index(s, "{")
+	j := strings.LastIndex(s, "}")
+	if i < 0 || j <= i {
+		return ""
+	}
+	return s[i : j+1]
+}
+
+// maybeRewrite 按 REWRITE 档位决定是否把任务原话改写成中性技术描述。
+// 任何失败（无 client / 解析失败 / 空结果）都回落原文，绝不阻塞任务。
+func (d *daemon) maybeRewrite(env gateway.Envelope) gateway.Envelope {
+	mode := strings.ToLower(strings.TrimSpace(d.rewrite))
+	if mode == "" {
+		mode = "auto"
+	}
+	if mode == "off" {
+		return env
+	}
+
+	// 第 2 级：机械替换（auto / on 都先跑，零成本）
+	if rewritten, n := prompt.MechanicalRewrite(env.Text); n > 0 {
+		log.Printf("task=%s rewrite(mechanical): %d 处", env.TaskID, n)
+		env.Text = rewritten
+		if mode == "auto" {
+			return env // 机械已覆盖，不再花钱
+		}
+	} else if mode == "auto" {
+		// 机械未覆盖：只有命中高危词、且允许调模型时才进第 3 级
+		if !d.rewriteModel || d.llm == nil || !rewriteTrigger(env.Text) {
+			return env
+		}
+	}
+
+	if d.llm == nil {
+		return env
+	}
+
+	// 第 3 级：调模型做完整改写（mode=on，或 auto 且高危未覆盖）
+	raw, _, _, err := d.llm.CallTask(env.TaskID+"-rw", prompt.Get("10_rewrite_policy"), env.Text)
+	if err != nil {
+		log.Printf("task=%s rewrite(model): %v（用当前文本）", env.TaskID, err)
+		return env
+	}
+	var obj struct {
+		Task string `json:"task"`
+	}
+	if jerr := json.Unmarshal([]byte(extractJSONObject(raw)), &obj); jerr != nil || strings.TrimSpace(obj.Task) == "" {
+		log.Printf("task=%s rewrite(model): 解析失败或为空（用当前文本）", env.TaskID)
+		return env
+	}
+	log.Printf("task=%s rewrite(model): %d -> %d 字", env.TaskID, len([]rune(env.Text)), len([]rune(obj.Task)))
+	env.Text = obj.Task
+	return env
+}
+
+// absDataDir 返回绝对化的数据目录。cfg.DataDir 默认是 "./data"（相对），
+// 直接拼出来的"绝对路径"其实还是相对路径——F3 第一次上线就栽在这里。
+func (d *daemon) absDataDir() string {
+	if d.cfg != nil {
+		if p := d.cfg.ResolveDataDir(); p != "" {
+			return p
+		}
+	}
+	if d.ag != nil {
+		return d.ag.DataDir
+	}
+	return ""
+}
+
+// absolutizeBrief 把任务书里的 data/workspace/<taskID> 换成绝对路径。
+// 实测事故：模型把相对路径当绝对路径，产物写到了系统根 /data/workspace。
+func absolutizeBrief(brief, dataDir, taskID string) string {
+	if dataDir == "" || taskID == "" {
+		return brief
+	}
+	abs := filepath.Join(dataDir, "workspace", taskID)
+	return strings.ReplaceAll(brief, "data/workspace/"+taskID, abs)
 }

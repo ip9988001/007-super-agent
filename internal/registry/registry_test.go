@@ -862,3 +862,31 @@ func TestReloadKeepsRuntimeOverrides(t *testing.T) {
 		t.Fatalf("after Reload, entryPointOverride = %v, want cap-test-good=echo", ov)
 	}
 }
+
+// cli 的绝对路径探针：存在不够，必须可执行（2026-12-04）。
+// 背景：cap-code-ghidra 的 entry_point 写错路径也标了 verified，
+// 执行首轮才炸——探针要当场拦下。
+func TestProbeEntryCLINeedsExecutable(t *testing.T) {
+	tmp := t.TempDir()
+	exe := filepath.Join(tmp, "ok.sh")
+	if err := os.WriteFile(exe, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := ProbeEntry(Entry{CallType: "cli", EntryPoint: exe}); err != nil {
+		t.Fatalf("ProbeEntry(cli, executable): %v", err)
+	}
+	if err := ProbeEntry(Entry{CallType: "cli", EntryPoint: exe + " --version"}); err != nil {
+		t.Fatalf("ProbeEntry(cli, executable 带参数): %v", err)
+	}
+
+	noexec := filepath.Join(tmp, "noexec.sh")
+	if err := os.WriteFile(noexec, []byte("#!/bin/sh\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ProbeEntry(Entry{CallType: "cli", EntryPoint: noexec}); err == nil {
+		t.Fatal("cli 的绝对路径不可执行时必须失败")
+	}
+	if err := ProbeEntry(Entry{CallType: "cli", EntryPoint: tmp}); err == nil {
+		t.Fatal("cli 的绝对路径是目录时必须失败")
+	}
+}

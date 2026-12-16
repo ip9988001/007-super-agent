@@ -1,3 +1,6 @@
+> 路径校准 2026-12-04：本文里的路径已按 007 本机（/root/super-agent-007）改过；标注 ⟨本机无: …⟩ 的是三号专有、本机没有的组件。
+> 「实际效果／坑」段落里的进程名、行号、耗时来自三号实测，**尚未在 007 重测**，引用时以本机实跑为准。
+
 # design-md-library
 ## 一句话
 84 个真实站点设计语言的 DESIGN.md（每份 4–44KB，VoltAgent/awesome-design-md · MIT）；`/design` 路由按品牌取 tokens + 铁律，或按它改造目标项目。
@@ -12,7 +15,7 @@
 
 ## 怎么调
 ```bash
-L=/data/workspace/design-md-library
+L=/root/super-agent-007/tools
 ls $L/design-md | wc -l                                  # 84
 grep -n "stripe" $L/DESIGN-MD-INDEX.md                  # 先看一行摘要再决定读不读
 sed -n '1,80p' $L/design-md/stripe/DESIGN.md            # frontmatter tokens（最值钱的一段）

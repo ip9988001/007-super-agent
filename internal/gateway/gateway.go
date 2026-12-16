@@ -30,12 +30,16 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"007-super-agent/internal/account"
 	"007-super-agent/internal/agent"
 	"007-super-agent/internal/config"
 	"007-super-agent/internal/executor"
@@ -103,6 +107,41 @@ type pendingItem struct {
 	panicMsg      string   // handler panic 的值（G1-6 号：finish 写失败回执与 fail_reason 用）
 }
 
+// InspectView 是只读清单（工具 / skills / capabilities）。
+type InspectView interface {
+	Tools() any
+	Skills() any
+	Capabilities() any
+}
+
+// SettingsView 是可编辑配置（白名单；读掩码、写备份）。
+type SettingsView interface {
+	Get() any
+	Save(patch map[string]string) (map[string]any, error)
+}
+
+// AccountView 是账户余额查询的只读接口（account.Client 实现）。
+type AccountView interface {
+	Get() account.Balance
+}
+
+// TaskView 是任务级只读视图（步骤、产物文件）。
+type TaskView interface {
+	Steps(taskID string) any
+	Files(taskID string) any
+	ReadFile(taskID, name string) ([]byte, bool)
+	Step(taskID string, n int) ([]byte, bool)
+}
+
+// SessionView 是会话查询的只读接口（agent.SessionStore 实现）。
+// 返回 any 由 gateway 直接 JSON 编码，避免 gateway 反向依赖 agent 包。
+type SessionView interface {
+	ListSessions() any
+	SessionDetail(key string, n int) any
+	Rename(key, title string) error
+	Delete(key string) error
+}
+
 // Gateway 是双车道入口网关：HTTP 收信 → 落盘/合并/排队 → 双车道处理。
 type Gateway struct {
 	cfg     *config.Config
@@ -125,9 +164,38 @@ type Gateway struct {
 	laneMigration time.Duration
 
 	sessionID string
+	sessions  SessionView  // 只读会话查询；nil 时 /sessions 返回 404
+	account   AccountView  // 只读余额；nil 时 /account 返回 404
+	tasks     TaskView     // 任务步骤/产物；nil 时 /tasks 返回 404
+	uploadDir string       // 附件落盘目录；空时 /upload 返回 503
+	inspect   InspectView  // 工具/skills/capabilities 只读清单
+	settings  SettingsView // 白名单配置读写
+	events    *eventBus    // 任务开始/结束事件（SSE）
 
 	stop chan struct{}
 	done chan struct{}
+}
+
+// SetSessionView 注入只读会话查询（main 启动时接 agent.SessionStore）。
+func (g *Gateway) SetSessionView(v SessionView) { g.sessions = v }
+
+// SetAccountView 注入账户余额查询（main 启动时接 account.Client）。
+func (g *Gateway) SetAccountView(v AccountView) { g.account = v }
+
+// SetTaskView 注入任务级只读视图（main 启动时接 taskView）。
+func (g *Gateway) SetTaskView(v TaskView) { g.tasks = v }
+
+// SetInspectView 注入只读清单。
+func (g *Gateway) SetInspectView(v InspectView) { g.inspect = v }
+
+// SetSettingsView 注入配置读写。
+func (g *Gateway) SetSettingsView(v SettingsView) { g.settings = v }
+
+// InFlight 返回正在跑 + 排队中的任务数（重启前检查）。
+func (g *Gateway) InFlight() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(g.running) + len(g.pending)
 }
 
 // New 建网关。handler 由双车道 worker 并发调用，返回 L1 状态串（供 finish 标 DONE/FAILED），调用方须保证 handler
@@ -137,6 +205,7 @@ func New(cfg *config.Config, led *ledger.Ledger, handler func(Envelope) string) 
 		cfg: cfg, led: led, handler: handler,
 		pending:  map[string]*pendingItem{},
 		running:  map[string]*pendingItem{},
+		events:   newEventBus(),
 		fastSem:  make(chan struct{}, 2),
 		heavySem: make(chan struct{}, 1),
 		stop:     make(chan struct{}),
@@ -188,6 +257,65 @@ func (g *Gateway) Stop() {
 
 // ServeHTTP 只接 POST /wake，其余 404/405。
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// 只读会话查询：GET /sessions（列表）、GET /sessions/<key>（详情）。
+	// 不碰 /wake 的入队与车道；未注入时按 404 处理，行为与改造前一致。
+	if (r.Method == http.MethodPatch || r.Method == http.MethodDelete) && strings.HasPrefix(r.URL.Path, "/sessions/") {
+		g.serveSessionMutate(w, r)
+		return
+	}
+	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/sessions") {
+		g.serveSessions(w, r)
+		return
+	}
+	if r.Method == http.MethodGet && r.URL.Path == "/account" {
+		if g.account == nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(g.account.Get())
+		return
+	}
+	if r.Method == http.MethodGet && (r.URL.Path == "/tools" || r.URL.Path == "/skills" || r.URL.Path == "/capabilities") {
+		g.serveInspect(w, r)
+		return
+	}
+	if (r.Method == http.MethodGet || r.Method == http.MethodPost) && r.URL.Path == "/settings" {
+		g.serveSettings(w, r)
+		return
+	}
+	if r.Method == http.MethodPost && r.URL.Path == "/admin/restart" {
+		g.serveRestart(w, r)
+		return
+	}
+	if r.Method == http.MethodPost && r.URL.Path == "/upload" {
+		g.serveUpload(w, r)
+		return
+	}
+	if r.Method == http.MethodGet && r.URL.Path == "/events" {
+		g.serveEvents(w, r)
+		return
+	}
+	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/assets/") {
+		g.serveAsset(w, r)
+		return
+	}
+	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/uploads/") {
+		g.serveUploadGet(w, r)
+		return
+	}
+	if r.Method == http.MethodGet && (r.URL.Path == "/" || r.URL.Path == "/ui") {
+		g.serveUI(w, r)
+		return
+	}
+	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/tasks/") {
+		if strings.HasSuffix(r.URL.Path, "/file") {
+			g.serveTaskFile(w, r)
+			return
+		}
+		g.serveTask(w, r)
+		return
+	}
 	if r.URL.Path != "/wake" {
 		http.NotFound(w, r)
 		return
@@ -486,6 +614,7 @@ func (g *Gateway) tryDispatch(it *pendingItem) {
 // 不暂停任务本身；handler 崩溃只记，不杀 worker。
 func (g *Gateway) processLane(it *pendingItem) {
 	defer g.inflight.Done()
+	g.publishEvent("started", it.env.TaskID, "")
 	done := make(chan struct{})
 	var panicked bool
 	go func() {
@@ -526,6 +655,12 @@ func (g *Gateway) processLane(it *pendingItem) {
 // finish 收尾：写回执文件 → 记 acked 与水位 → inbox 行标 DONE/FAILED →
 // panic 写失败回执（6 号）→ 写 plan_state 终态信号（7 号）。
 func (g *Gateway) finish(it *pendingItem, panicked bool) {
+	// SSE：任务收口通知（成功/失败/panic 都走这里）。
+	status := it.resultStatus
+	if panicked {
+		status = "panic"
+	}
+	g.publishEvent("finished", it.env.TaskID, status)
 	// G2-14 号 b：注销 running 登记。finish 是 processLane 全部路径的收口
 	// （Fast 完成与转 Heavy 后都调 finish，handler panic 也一样），
 	// 所以放这里能覆盖 panic 路径。只注销登记的正是本项时——水位重排的
@@ -784,4 +919,256 @@ func (g *Gateway) recordWatermark(forceAlert bool) {
 		Box: "gateway", SeenSeq: w.Seen, AckedSeq: w.Acked,
 		OldestUnackedAgeS: w.OldestUnackedS, UnackedAlert: w.UnackedAlert,
 	})
+}
+
+// serveSessions 处理 GET /sessions 与 GET /sessions/<key>。
+// 只读：不写账本、不建任务、不改会话状态。
+func (g *Gateway) serveSessions(w http.ResponseWriter, r *http.Request) {
+	if g.sessions == nil {
+		http.NotFound(w, r)
+		return
+	}
+	key := strings.TrimPrefix(r.URL.Path, "/sessions")
+	key = strings.TrimPrefix(key, "/")
+	w.Header().Set("Content-Type", "application/json")
+	if key == "" {
+		_ = json.NewEncoder(w).Encode(g.sessions.ListSessions())
+		return
+	}
+	if unescaped, err := url.PathUnescape(key); err == nil {
+		key = unescaped
+	}
+	n := 20
+	if q := r.URL.Query().Get("n"); q != "" {
+		if v, err := strconv.Atoi(q); err == nil && v > 0 && v <= 200 {
+			n = v
+		}
+	}
+	detail := g.sessions.SessionDetail(key, n)
+	if detail == nil {
+		http.Error(w, "session not found", http.StatusNotFound)
+		return
+	}
+	_ = json.NewEncoder(w).Encode(detail)
+}
+
+// serveTask 处理 GET /tasks/<id>/steps 与 /tasks/<id>/files（只读）。
+func (g *Gateway) serveTask(w http.ResponseWriter, r *http.Request) {
+	if g.tasks == nil {
+		http.NotFound(w, r)
+		return
+	}
+	rest := strings.TrimPrefix(r.URL.Path, "/tasks/")
+	// /tasks/<id>/step/<n>：先拆这一段，避免被通用拆分吃掉。
+	if i := strings.LastIndex(rest, "/step/"); i > 0 {
+		taskID, ns := rest[:i], rest[i+len("/step/"):]
+		n, err := strconv.Atoi(ns)
+		if err != nil || n <= 0 || n > 1000 {
+			http.Error(w, "bad step", http.StatusBadRequest)
+			return
+		}
+		data, ok := g.tasks.Step(taskID, n)
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write(data)
+		return
+	}
+	i := strings.LastIndex(rest, "/")
+	if i <= 0 {
+		http.NotFound(w, r)
+		return
+	}
+	taskID, kind := rest[:i], rest[i+1:]
+	var out any
+	switch kind {
+	case "steps":
+		out = g.tasks.Steps(taskID)
+	case "files":
+		out = g.tasks.Files(taskID)
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	if out == nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(out)
+}
+
+// serveInspect 返回工具 / skills / capabilities 只读清单。
+func (g *Gateway) serveInspect(w http.ResponseWriter, r *http.Request) {
+	if g.inspect == nil {
+		http.NotFound(w, r)
+		return
+	}
+	var out any
+	switch r.URL.Path {
+	case "/tools":
+		out = g.inspect.Tools()
+	case "/skills":
+		out = g.inspect.Skills()
+	case "/capabilities":
+		out = g.inspect.Capabilities()
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(out)
+}
+
+// serveSettings 读写白名单配置（GET 掩码 / POST 保存）。
+func (g *Gateway) serveSettings(w http.ResponseWriter, r *http.Request) {
+	if g.settings == nil {
+		http.NotFound(w, r)
+		return
+	}
+	if r.Method == http.MethodGet {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(g.settings.Get())
+		return
+	}
+	var patch map[string]string
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&patch); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	res, err := g.settings.Save(patch)
+	w.Header().Set("Content-Type", "application/json")
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	_ = json.NewEncoder(w).Encode(res)
+}
+
+// serveRestart 在无任务时延迟 2 秒重启服务（让响应先返回）。
+func (g *Gateway) serveRestart(w http.ResponseWriter, r *http.Request) {
+	if n := g.InFlight(); n > 0 {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok": false, "in_flight": n,
+			"error": "还有任务在跑，等它跑完再重启",
+		})
+		return
+	}
+	cmd := exec.Command("systemd-run", "--on-active=2", "--unit=super-agent-restart", "systemctl", "restart", "super-agent")
+	out, err := cmd.CombinedOutput()
+	w.Header().Set("Content-Type", "application/json")
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error(), "out": string(out)})
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "restart_in": "2s"})
+}
+
+// PublishThinking 广播一条"思考"（模型思维链摘要）。
+func (g *Gateway) PublishThinking(taskID, text string) {
+	if g.events == nil || text == "" {
+		return
+	}
+	msg, _ := json.Marshal(map[string]any{"type": "thinking", "task_id": taskID, "text": text})
+	g.events.publish(msg)
+}
+
+// PublishStep 广播一条执行步骤事件（由 agent.OnStep 调用）。
+func (g *Gateway) PublishStep(taskID string, iter int, toolID, command, status string, exitCode int, output string, durationMs int64) {
+	if g.events == nil {
+		return
+	}
+	msg, _ := json.Marshal(map[string]any{
+		"type": "step", "task_id": taskID, "iter": iter, "tool_id": toolID, "command": command,
+		"status": status, "exit_code": exitCode, "output": output, "duration_ms": durationMs,
+	})
+	g.events.publish(msg)
+}
+
+// publishEvent 广播一条 SSE 事件。
+func (g *Gateway) publishEvent(kind, taskID, status string) {
+	if g.events == nil {
+		return
+	}
+	msg, _ := json.Marshal(map[string]string{"type": kind, "task_id": taskID, "status": status})
+	g.events.publish(msg)
+}
+
+// serveEvents 是 SSE 推送：任务开始/结束事件。
+func (g *Gateway) serveEvents(w http.ResponseWriter, r *http.Request) {
+	fl, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "stream unsupported", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	ch := g.events.subscribe()
+	defer g.events.unsubscribe(ch)
+	_, _ = w.Write([]byte(": connected\n\n"))
+	fl.Flush()
+	// 15 秒心跳，防代理断开。
+	tick := time.NewTicker(15 * time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case msg, ok := <-ch:
+			if !ok {
+				return
+			}
+			_, _ = w.Write([]byte("data: " + string(msg) + "\n\n"))
+			fl.Flush()
+		case <-tick.C:
+			_, _ = w.Write([]byte(": ping\n\n"))
+			fl.Flush()
+		}
+	}
+}
+
+// serveSessionMutate 处理 PATCH（重命名）与 DELETE（删除）会话。
+func (g *Gateway) serveSessionMutate(w http.ResponseWriter, r *http.Request) {
+	if g.sessions == nil {
+		http.NotFound(w, r)
+		return
+	}
+	key := strings.TrimPrefix(r.URL.Path, "/sessions/")
+	if key == "" {
+		http.NotFound(w, r)
+		return
+	}
+	if unescaped, err := url.PathUnescape(key); err == nil {
+		key = unescaped
+	}
+	if r.Method == http.MethodDelete {
+		if err := g.sessions.Delete(key); err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "deleted": key})
+		return
+	}
+	var body struct {
+		Title string `json:"title"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8<<10)).Decode(&body); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	if err := g.sessions.Rename(key, body.Title); err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "key": key, "title": body.Title})
 }
