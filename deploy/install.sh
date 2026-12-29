@@ -22,37 +22,41 @@ ENV_FILE="${ENV_FILE:-/etc/super-agent/.env}"
 echo "=== 1. system deps + toolchain + venv ==="
 bash "$REPO_ROOT/deploy/deps.sh"
 
-echo "=== 2. build 007 (main + ctxread) ==="
+echo "=== 2. build 007 ==="
 [ "$(go version 2>/dev/null | awk '{print $3}')" = "go1.27.4" ] || { echo "install.sh: go 1.27.4 not found after deps.sh" >&2; exit 1; }
-mkdir -p "$DEPLOY_DIR"
+mkdir -p "$DEPLOY_DIR/tools"
 cd "$REPO_ROOT"
 go build -o "$DEPLOY_DIR/super-agent" ./cmd/super-agent
-go build -o "$DEPLOY_DIR/tools/ctxread" ./cmd/ctxread
 "$DEPLOY_DIR/super-agent" --help 2>&1 | head -3 || true
 echo "built: $(md5sum "$DEPLOY_DIR/super-agent" | awk '{print $1}')"
-echo "ctxread: $(md5sum "$DEPLOY_DIR/tools/ctxread" | awk '{print $1}')"
 
-echo "=== 3. data dir (constitutions / registry / index) ==="
+echo "=== 3. data dir (registry / index seeds) ==="
+SEED_DIR="$REPO_ROOT/install/seed-data"
+[ -f "$SEED_DIR/registry/registry.json" ] || SEED_DIR="$REPO_ROOT/step1"
 mkdir -p "$DEPLOY_DIR/data/prompts" "$DEPLOY_DIR/data/registry" "$DEPLOY_DIR/data/index"
-for f in "$REPO_ROOT/prompts/"*.md; do
-  base="$(basename "$f")"
-  if [ ! -f "$DEPLOY_DIR/data/prompts/$base" ]; then
-    cp "$f" "$DEPLOY_DIR/data/prompts/"
-    echo "installed data/prompts/$base"
-  else
-    echo "data/prompts/$base exists, skip"
-  fi
-done
+if [ -d "$REPO_ROOT/prompts" ]; then
+  for f in "$REPO_ROOT/prompts/"*.md; do
+    base="$(basename "$f")"
+    if [ ! -f "$DEPLOY_DIR/data/prompts/$base" ]; then
+      cp "$f" "$DEPLOY_DIR/data/prompts/"
+      echo "installed data/prompts/$base"
+    else
+      echo "data/prompts/$base exists, skip"
+    fi
+  done
+else
+  echo "prompts/ not found, skip"
+fi
 if [ ! -f "$DEPLOY_DIR/data/registry/registry.json" ]; then
-  cp "$REPO_ROOT/step1/registry/registry.json" "$DEPLOY_DIR/data/registry/registry.json"
-  echo "installed data/registry/registry.json"
+  cp "$SEED_DIR/registry/registry.json" "$DEPLOY_DIR/data/registry/registry.json"
+  echo "installed data/registry/registry.json (seed=$SEED_DIR)"
 else
   echo "data/registry/registry.json exists, skip"
 fi
 for sub in L1.md L2 L3; do
-  if [ -e "$REPO_ROOT/step1/index/$sub" ]; then
+  if [ -e "$SEED_DIR/index/$sub" ]; then
     if [ ! -e "$DEPLOY_DIR/data/index/$sub" ]; then
-      cp -a "$REPO_ROOT/step1/index/$sub" "$DEPLOY_DIR/data/index/"
+      cp -a "$SEED_DIR/index/$sub" "$DEPLOY_DIR/data/index/"
       echo "installed data/index/$sub"
     else
       echo "data/index/$sub exists, skip"
@@ -101,6 +105,22 @@ EOF
   chmod 600 "$ENV_FILE"
   echo "installed $ENV_FILE (0600)"
   echo "可选键（备份、搜索功能用）事后补：GITHUB_TOKEN、TAVILY_API_KEY、TAVILY_PASSWORD"
+fi
+
+# 源码构建的二进制没有内置 PROMPT_KEY：必须写进 .env（或进程环境）
+if ! grep -q '^PROMPT_KEY=' "$ENV_FILE" 2>/dev/null; then
+  PK="${PROMPT_KEY:-}"
+  if [ -z "$PK" ] && [ -t 0 ]; then
+    printf '请输入 PROMPT_KEY（提示词资产解密密钥，只写进 %s，不回显）: ' "$ENV_FILE"
+    read -r -s PK; echo
+  fi
+  if [ -n "$PK" ]; then
+    printf '\nPROMPT_KEY=%s\n' "$PK" >> "$ENV_FILE"
+    chmod 600 "$ENV_FILE"
+    echo "installed PROMPT_KEY into $ENV_FILE"
+  else
+    echo "WARN: 没有 PROMPT_KEY —— 源码构建的二进制启动时会因解密提示词失败；请用 sudo PROMPT_KEY=... bash deploy/install.sh 或在 $ENV_FILE 里补 PROMPT_KEY。" >&2
+  fi
 fi
 
 echo "=== 6. systemd unit ==="

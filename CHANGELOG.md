@@ -2,6 +2,15 @@
 
 本文件记录 007-super-agent 的版本变更，格式参考 Keep a Changelog，版本号遵循语义化版本。
 
+## [Unreleased]
+
+### Added
+- **`install-linux.sh`（一行式 Linux 安装，拉最新 Release）**：解析 GitHub `releases/latest`（或 `--version <tag>`）→ 下载 `007-super-agent-linux-amd64` + `.sha256` 并校验 → 下载同 tag 源码归档取 `install/seed-data`（131 条 registry + index）与 `tools/` → 装到 `/root/super-agent-007`（二进制、data、tools、deploy、step1、文档）→ apt 基础依赖 / Ollama + qwen3-embedding:0.6b / `install-toolchain.sh`（可用 `--skip-ollama` / `--skip-tools` 跳过）→ 写 `/etc/super-agent/.env`（0600，已有不覆盖，需 `DEEPSEEK_API_KEY`）→ 生成并启用 systemd 单元 → 自检（is-active / 6262 / `GET /` / journald）。支持 `--dry-run` / `--no-service` / `--install-dir` / `--env-file` / `--repo`。
+- **README** 更新：Linux 一行式安装命令与选项。
+
+### Fixed
+- **`deploy/install.sh`（源码构建路线）三处失效修复**：去掉仓库里并不存在的 `cmd/ctxread` 构建与校验；`prompts/` 缺失时跳过（不再因 glob 不展开报错）；种子改用 `install/seed-data`（131:131，找不到才回退 `step1/`）；补 `PROMPT_KEY` 处理（源码构建的二进制没有内置 key，必须从环境变量/交互读入并写进 `.env`，否则启动解密失败）。
+
 ## [v1.0.15-linux] - 2026-12-29
 
 ### Changed

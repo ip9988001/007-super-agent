@@ -6,14 +6,16 @@
 
 本仓库是 **007 的 Linux 原版主线**。跨平台代码与 WebUI 已与 [`007Agent-Win`](https://github.com/ip9988001/007Agent-Win) **v1.0.15**（commit `7121370`）对齐；Windows 专属的安装器 / 服务 / 计划任务 / 工具配置箱由 `007Agent-Win` 发布，本仓库保留同一份源码（Linux 构建时由 build tag 自动排除 Windows 文件）。
 
-Linux（Debian 12）一键部署（`deploy/install.sh`）：
+Linux（Debian 12）一行式安装（拉 **最新 Release** 的 linux-amd64 二进制，内置 PROMPT_KEY）：
 
 ```bash
-sudo bash deploy/install.sh                      # 依赖 + Go + Ollama + venv + 编译 + systemd，交互式填 DEEPSEEK_API_KEY
-# 或分步：
-sudo bash deploy/deps.sh
-go build -o super-agent ./cmd/super-agent        # 需要 Go 1.26+
+curl -fsSL https://raw.githubusercontent.com/ip9988001/007-super-agent/main/install-linux.sh | sudo bash
+# 非交互 + 跳过 39 工具链：
+curl -fsSL https://raw.githubusercontent.com/ip9988001/007-super-agent/main/install-linux.sh \
+  | sudo DEEPSEEK_API_KEY=sk-... bash -s -- --skip-tools
 ```
+
+`install-linux.sh` 选项：`--version <tag>`（默认 latest）、`--skip-tools`、`--skip-ollama`、`--no-service`、`--dry-run`。源码构建路线（需要 Go 1.26+）：`sudo bash deploy/install.sh`；或分步 `sudo bash deploy/deps.sh` → `go build -o super-agent ./cmd/super-agent`。
 
 - 工作区**默认关闭**（`WORKSPACE_DIR` 留空 = 不切 cwd、不做路径围栏，整机可用；显式设 `WORKSPACE_DIR` 才启用）。
 - v1.0.15 的功能在 Linux 侧同样可用：子智能体与协作群、对话/轨迹双视图、会话工作区分组、环境自检 `doctor` 与便携运行时自动补装、关灯主题、会话状态圆点/欢迎页、会话回复全文落库等。
