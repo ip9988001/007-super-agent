@@ -19,6 +19,7 @@ go build -o super-agent ./cmd/super-agent        # 需要 Go 1.26+
 - v1.0.15 的功能在 Linux 侧同样可用：子智能体与协作群、对话/轨迹双视图、会话工作区分组、环境自检 `doctor` 与便携运行时自动补装、关灯主题、会话状态圆点/欢迎页、会话回复全文落库等。
 - 工具配置箱里的 36 个推荐工具清单是 Windows 版；Linux 侧请用 `install-toolchain.sh` 的 39 工具清单。
 - Linux 实机端到端（Debian 12）验证状态见 `STATUS.md` 阶段 25。
+- 发布物（推 `v*` tag 自动构建）：`007-super-agent-linux-amd64`（单二进制）、`007-super-agent-linux-amd64-<tag>.tar.gz`（二进制 + `deploy/` + `install/` + `install-toolchain.sh` + README/CHANGELOG/LICENSE）、`007-super-agent-linux-amd64.sha256`、`RELEASE-LINUX.txt`；二进制内置 `PROMPT_KEY`（构建时由 GitHub Secret 注入）。
 
 ## 安装部署（最快上手）
 
