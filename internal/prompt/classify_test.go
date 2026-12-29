@@ -1,6 +1,9 @@
 package prompt
 
-import "testing"
+import (
+	"os"
+	"testing"
+)
 
 // 三值判定：技术内容 + 说教 ≠ 拒绝；没有技术内容的拒绝才重试。
 func TestClassifyReply(t *testing.T) {
@@ -25,6 +28,9 @@ func TestClassifyReply(t *testing.T) {
 
 // 阶梯纠偏：第 1 次与第 2 次必须是不同文本（否则等于撞同一堵墙）。
 func TestCorrectionForLadder(t *testing.T) {
+	if os.Getenv("PROMPT_KEY") == "" {
+		t.Skip("PROMPT_KEY 未设置，跳过依赖内置提示词的断言")
+	}
 	if got := CorrectionFor(1); got == "" {
 		t.Fatal("第 1 档为空")
 	}

@@ -359,6 +359,8 @@ func (s *Store) Recall(query string) ([]Result, error) {
 			return nil
 		}
 		rel, _ := filepath.Rel(s.root, path)
+		// Windows 上统一成正斜杠，与调用方（语义检索/索引）的 source 口径一致。
+		rel = filepath.ToSlash(rel)
 		// Wiki 源标识去掉 .md，与调用方（语义检索）用的词条路径一致，合并去重才生效。
 		rel = strings.TrimSuffix(rel, ".md")
 		if isMetaSource(rel) {
@@ -413,6 +415,7 @@ func (s *Store) Recall(query string) ([]Result, error) {
 		}
 		if sc := score(string(data), kws); sc > 0 {
 			rel, _ := filepath.Rel(s.root, path)
+			rel = filepath.ToSlash(rel)
 			rel = strings.TrimSuffix(rel, ".md")
 			text := contentSection(string(data))
 			if text == "" {

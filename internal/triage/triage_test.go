@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -134,6 +135,9 @@ func TestTier0PrefixHit(t *testing.T) {
 }
 
 func TestBuildTriagePrompt(t *testing.T) {
+	if os.Getenv("PROMPT_KEY") == "" {
+		t.Skip("PROMPT_KEY 未设置，跳过依赖内置提示词的断言")
+	}
 	rg := loadReg(t)
 	p := BuildTriagePrompt(rg, "帮我查一下今天天气怎么样")
 	for _, want := range []string{"DIRECT|TOOL|AGENT", `{"route"`, "帮我查一下今天天气怎么样"} {
@@ -399,10 +403,19 @@ func TestResolveToolProbeFailed(t *testing.T) {
 	}
 }
 
+// probeEchoEntryPoint 给探针测试一个各平台都能在 PATH 里找到的命令：
+// Unix 用 echo，Windows 上 echo 是 cmd 内建（不在 PATH），改用 cmd /c echo。
+func probeEchoEntryPoint() string {
+	if runtime.GOOS == "windows" {
+		return "cmd /c echo tesseract"
+	}
+	return "echo tesseract"
+}
+
 // TestResolveToolProbePasses 是 B-03 的通过路：verified=false 但
 // entry_point 真实存在的工具，探针通过后照常定位，不禁用。
 func TestResolveToolProbePasses(t *testing.T) {
-	dir := fixtureWithEntryPoint(t, "cap-ops-tesseract", "echo tesseract")
+	dir := fixtureWithEntryPoint(t, "cap-ops-tesseract", probeEchoEntryPoint())
 	rg, err := registry.Load(dir)
 	if err != nil {
 		t.Fatalf("load registry: %v", err)

@@ -21,26 +21,48 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"007-super-agent/internal/ledger"
 	"007-super-agent/internal/nativetools"
+	"007-super-agent/internal/procgroup"
+	"007-super-agent/internal/sysenv"
+	"007-super-agent/internal/toolenv"
+	"007-super-agent/internal/winenv"
 )
 
 // InlineThreshold 是内联执行的上限：≤30 秒等结果，>30 秒转后台协程。
 const InlineThreshold = 30 * time.Second
-
-// killGrace 是 SIGTERM 到 SIGKILL 之间的等待：够子进程收尾，又不拖慢超时返回。
-const killGrace = 200 * time.Millisecond
 
 // runMode 是当前运行档位，写入账本供审计（由主程序 SetMode 注入）。
 var runMode string
 
 // SetMode 由主程序在启动时调用。
 func SetMode(m string) { runMode = m }
+
+// defaultWorkspaceDir 是主程序启动时注入的默认工作区（阶段 10）。非空时
+// RunRequest.Dir 为空的命令与原生工具都在这里执行；为空保持旧行为（继承进程
+// cwd）。只在启动时设置一次，测试可用 SetWorkspaceDir 注入。
+var defaultWorkspaceDir string
+
+// SetWorkspaceDir 由主程序在启动时调用，设置默认工作区目录（空=未启用）。
+func SetWorkspaceDir(dir string) { defaultWorkspaceDir = strings.TrimSpace(dir) }
+
+// effectiveDir 决定一次执行的实际工作目录：req.Dir 优先；为空时回落到
+// Executor.WorkspaceDir（显式注入）→ 包级 defaultWorkspaceDir；都空则返回 ""
+// （沿用旧行为：子进程继承守护进程 cwd，原生工具按自身 dir 逻辑解析）。
+func (e *Executor) effectiveDir(dir string) string {
+	if d := strings.TrimSpace(dir); d != "" {
+		return d
+	}
+	if d := strings.TrimSpace(e.WorkspaceDir); d != "" {
+		return d
+	}
+	return defaultWorkspaceDir
+}
 
 // MaxTimeout 是后台任务的最长存活时间：1800 秒，超了杀掉并记账。
 // 字段化是为了测试能把它调小，不用真等 1800 秒。
@@ -71,6 +93,8 @@ type Result struct {
 	// 只读字段，不参与既有记账口径；单路硬封顶 1MB，超了截断并留标记。
 	StdoutFull string
 	StderrFull string
+	// ParentTaskID 是子智能体任务的父任务号（空=主任务），写进 execution_ledger。
+	ParentTaskID string
 }
 
 // Handle 是后台任务的句柄：Run 立刻返回它，不等结果。
@@ -107,12 +131,22 @@ type RunRequest struct {
 	Dir       string   // 工作目录（空 = 继承守护进程 cwd；锻造 staging 测试用它，
 	// 否则相对路径参数在守护进程 cwd 下找不到输入文件）
 	Timeout time.Duration // ≤30s 内联，>30s 后台；>1800s 截到 1800s
+	// ParentTaskID 是子智能体任务的父任务号（空=主任务），原样写进账本。
+	ParentTaskID string
 }
 
 // Executor 是直接执行层。
 type Executor struct {
 	Ledger *ledger.Ledger
 	Env    []string // nil 时继承 os.Environ()；测试可注入缺 HOME 的环境
+	// WorkspaceDir（阶段 10）：req.Dir 为空时的默认工作目录；为空时回落到
+	// 包级 SetWorkspaceDir 注入的值；都空则保持旧行为（继承进程 cwd）。
+	WorkspaceDir string
+	// ToolEnv（阶段 17）：便携运行时管理器；非 nil 时，外部命令缺 bash/python/node
+	// 会先自动补装到 007 工具目录并重试，同时把 managed 工具目录注入子进程 PATH。
+	ToolEnv *toolenv.Manager
+	// OnEnvEvent 是自动补装进度旁路（main 接到网关 SSE）；可为 nil。
+	OnEnvEvent func(taskID string, ev toolenv.Event)
 }
 
 // truncateRunes 按字符截断到 n 个字（第 6 轮坑 2：先转 []rune）。
@@ -135,30 +169,47 @@ func lastLines(s string, n int) string {
 	return strings.Join(lines[len(lines)-n:], "\n")
 }
 
-// checkEnv 校验 Login Shell 环境齐全：HOME、PATH 缺失就明确报错，
-// 不许静默跑下去重演二号 27 次失败的事故。
-func (e *Executor) checkEnv() error {
-	env := e.Env
-	if env == nil {
-		env = os.Environ()
-	}
+// checkEnvSlice 校验运行环境齐全（大小写不敏感，平台语义正确）：
+//   - PATH：必须存在且非空（调用前 childEnv 已做系统默认兜底）；
+//   - 用户目录：Unix 用 HOME；Windows 接受 USERPROFILE 或 HOME。
+//
+// 阶段 17 修：旧实现用 "PATH=" 区分大小写匹配，Windows 服务进程里键名是 Path
+// 导致所有工具启动前就被判缺 PATH（xlsx 任务 35 轮全部空转的根因）。
+func checkEnvSlice(env []string, goos string) error {
 	var missing []string
-	for _, k := range []string{"HOME", "PATH"} {
-		found := false
-		for _, kv := range env {
-			if strings.HasPrefix(kv, k+"=") && len(kv) > len(k)+1 {
-				found = true
-				break
-			}
+	if !sysenv.HasNonEmpty(env, "PATH") {
+		missing = append(missing, "PATH")
+	}
+	if goos == "windows" {
+		if !sysenv.HasNonEmpty(env, "USERPROFILE") && !sysenv.HasNonEmpty(env, "HOME") {
+			missing = append(missing, "USERPROFILE")
 		}
-		if !found {
-			missing = append(missing, k)
-		}
+	} else if !sysenv.HasNonEmpty(env, "HOME") {
+		missing = append(missing, "HOME")
 	}
 	if len(missing) > 0 {
 		return fmt.Errorf("%w: 缺 %s", ErrMissingEnv, strings.Join(missing, "、"))
 	}
 	return nil
+}
+
+// childEnv 构造实际传给子进程的环境：基础兜底（PATH 真缺失用默认值、
+// Windows USERPROFILE 可由 HOME 兜底）+ 把 007 工具目录插到 PATH 最前。
+func (e *Executor) childEnv() []string {
+	base := e.Env
+	if base == nil {
+		base = os.Environ()
+	}
+	var dirs []string
+	if e.ToolEnv != nil {
+		dirs = e.ToolEnv.BinDirs()
+	}
+	return sysenv.PrepareRuntimeEnv(base, dirs, runtime.GOOS)
+}
+
+// checkEnv 对当前有效环境（已兜底 + 注入 managed 目录）做最终校验。
+func (e *Executor) checkEnv() error {
+	return checkEnvSlice(e.childEnv(), runtime.GOOS)
 }
 
 // record 写一行执行回执。失败返回错误，由调用方按 G4-9 号处理
@@ -181,8 +232,9 @@ func (e *Executor) record(r *Result) error {
 		StdoutTail: r.StdoutTail,
 		ErrHead:    r.ErrHead,
 		DurationMs: r.DurationMs,
-		Status:     r.Status,
-		Mode:       r.Mode,
+		Status:       r.Status,
+		Mode:         r.Mode,
+		ParentTaskID: r.ParentTaskID,
 	}
 	_, err := e.Ledger.RecordExecution(rec)
 	if err != nil && isLedgerBusy(err) {
@@ -223,10 +275,9 @@ func (e *Executor) LastStage(taskID, toolID string) (stageNo int, artifactPath s
 }
 
 // Run 执行一次命令：≤30 秒内联等结果，>30 秒立刻返回任务句柄。
+// 环境自检已下移到 runCmd（原生工具不走 checkEnv）：即使外部 shell 环境异常，
+// 进程内 read/ls/edit/find/grep 等原生工具仍然可用。
 func (e *Executor) Run(req RunRequest) (*Result, *Handle, error) {
-	if err := e.checkEnv(); err != nil {
-		return nil, nil, err
-	}
 	if req.Timeout <= 0 {
 		return nil, nil, ErrInvalidTimeout
 	}
@@ -287,30 +338,65 @@ func capFullOutput(s string) string {
 func (e *Executor) runCmd(ctx context.Context, req RunRequest, cmdStr string, timeout time.Duration, cancel context.CancelFunc) (*Result, error) {
 	start := time.Now()
 	// 原生工具：argv[0] 是 "native:<名>" 时直接调进程内的 Go 函数，不起子进程。
+	// 必须在环境校验之前分发：原生工具不依赖 shell/PATH。
 	if len(req.Argv) > 0 && strings.HasPrefix(req.Argv[0], "native:") {
 		return e.runNative(ctx, req, cmdStr, timeout)
 	}
+	// 阶段 17：外部命令/脚本缺运行时（.sh→Git Bash、.py→Python、.js→Node）时，
+	// 自动补装便携版到 007 工具目录，然后继续本次执行（等价于自动重试）。
+	if e.ToolEnv != nil {
+		if comp := toolenv.ComponentForArgv(req.Argv); comp != "" {
+			var progress func(toolenv.Event)
+			if e.OnEnvEvent != nil {
+				progress = func(ev toolenv.Event) {
+					ev.TaskID = req.TaskID
+					e.OnEnvEvent(req.TaskID, ev)
+				}
+			}
+			if _, _, aerr := e.ToolEnv.Ensure(ctx, comp, progress); aerr != nil {
+				r := &Result{
+					TaskID: req.TaskID, SessionID: req.SessionID, ToolID: req.ToolID,
+					Command: cmdStr, ExitCode: -1, Status: "failure",
+					DurationMs: time.Since(start).Milliseconds(),
+					ErrHead:    truncateRunes("环境缺失："+aerr.Error(), 600),
+					ParentTaskID: req.ParentTaskID,
+				}
+				if recErr := e.record(r); recErr != nil {
+					r.LedgerErr = recErr.Error()
+					log.Printf("executor task=%s tool=%s 记账失败: %v", req.TaskID, req.ToolID, recErr)
+				}
+				return r, nil
+			}
+		}
+	}
+	// 平台入口分派（Windows）：.sh → Git Bash、.py → python、.js/.cjs → node、
+	// Linux 绝对路径 → Windows 命令名（LookPath）；Unix 上恒等不变。
+	// 对 llm.BuildArgv 已经改写过的 argv 幂等。
+	argv := winenv.AdaptArgv(req.Argv)
+	// 构造子进程环境并做最终校验（在外部进程启动前）。
+	env := e.childEnv()
+	if err := checkEnvSlice(env, runtime.GOOS); err != nil {
+		return nil, err
+	}
 	// 不用 CommandContext：它超时只杀直接子进程，孙进程（chrome/playwright、
 	// frpc、编译器等）会被留成孤儿，端口和内存在超时后继续被占。这里自己
-	// Start + Wait，超时就杀整个进程组（Setpgid 让子进程自成一组）。
-	cmd := exec.Command(req.Argv[0], req.Argv[1:]...)
-	if req.Dir != "" {
-		cmd.Dir = req.Dir
+	// Start + Wait，超时就杀整个进程组 / 作业对象（平台差异见 internal/procgroup）。
+	cmd := exec.Command(argv[0], argv[1:]...)
+	if dir := e.effectiveDir(req.Dir); dir != "" {
+		cmd.Dir = dir
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if e.Env != nil {
-		cmd.Env = e.Env
-	} else {
-		cmd.Env = os.Environ()
-	}
+	procgroup.SetAttr(cmd)
+	cmd.Env = env
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	if serr := cmd.Start(); serr != nil {
+	pg, serr := procgroup.Start(cmd)
+	if serr != nil {
 		r := &Result{
 			TaskID: req.TaskID, SessionID: req.SessionID, ToolID: req.ToolID, Command: cmdStr,
 			ExitCode: -1, Status: "failure", DurationMs: time.Since(start).Milliseconds(),
 			ErrHead: truncateRunes(fmt.Sprintf("executor: 启动失败: %v", serr), 600),
+			ParentTaskID: req.ParentTaskID,
 		}
 		if recErr := e.record(r); recErr != nil {
 			r.LedgerErr = recErr.Error()
@@ -318,17 +404,18 @@ func (e *Executor) runCmd(ctx context.Context, req RunRequest, cmdStr string, ti
 		}
 		return r, nil
 	}
+	defer pg.Close()
 	waited := make(chan error, 1)
 	// WaitDelay：进程退出后若仍有子进程持有 stdout/stderr 管道（典型：命令里
 	// 用 & 起了个服务），Wait 会一直等管道 EOF。Go 1.20+ 的这个字段让 Wait
 	// 在 5s 后强制返回，避免整条任务被一个后台子进程挂死。
 	cmd.WaitDelay = 5 * time.Second
-	go func() { waited <- cmd.Wait() }()
+	go func() { waited <- pg.Wait() }()
 	var runErr error
 	select {
 	case runErr = <-waited:
 	case <-ctx.Done():
-		killProcessGroup(cmd.Process.Pid)
+		pg.Kill()
 		runErr = <-waited // 等它真退出，别留僵尸
 	}
 	dur := time.Since(start)
@@ -339,6 +426,7 @@ func (e *Executor) runCmd(ctx context.Context, req RunRequest, cmdStr string, ti
 		DurationMs: dur.Milliseconds(),
 		StdoutFull: capFullOutput(stdout.String()),
 		StderrFull: capFullOutput(stderr.String()),
+		ParentTaskID: req.ParentTaskID,
 	}
 	if runErr != nil {
 		if ctx.Err() == context.DeadlineExceeded {
@@ -373,7 +461,7 @@ func (e *Executor) runCmd(ctx context.Context, req RunRequest, cmdStr string, ti
 func (e *Executor) runNative(ctx context.Context, req RunRequest, cmdStr string, timeout time.Duration) (*Result, error) {
 	start := time.Now()
 	name := strings.TrimPrefix(req.Argv[0], "native:")
-	stdout, stderr, exitCode := nativetools.Dispatch(ctx, name, req.Argv[1:], req.Dir)
+	stdout, stderr, exitCode := nativetools.Dispatch(ctx, name, req.Argv[1:], e.effectiveDir(req.Dir))
 	dur := time.Since(start)
 	r := &Result{
 		TaskID: req.TaskID, SessionID: req.SessionID, ToolID: req.ToolID, Command: cmdStr,
@@ -382,6 +470,7 @@ func (e *Executor) runNative(ctx context.Context, req RunRequest, cmdStr string,
 		DurationMs: dur.Milliseconds(),
 		StdoutFull: capFullOutput(stdout),
 		StderrFull: capFullOutput(stderr),
+		ParentTaskID: req.ParentTaskID,
 	}
 	if exitCode == 0 {
 		r.ExitCode = 0
@@ -396,17 +485,4 @@ func (e *Executor) runNative(ctx context.Context, req RunRequest, cmdStr string,
 		log.Printf("executor task=%s tool=%s 记账失败: %v", req.TaskID, req.ToolID, recErr)
 	}
 	return r, nil
-}
-
-// killProcessGroup 杀整个进程组（负 pgid）：先 SIGTERM 给一次体面退出的机会，
-// 短暂等后再 SIGKILL。主进程已经退出时 kill 返回 ESRCH，属正常，忽略。
-func killProcessGroup(pgid int) {
-	if pgid <= 0 {
-		return
-	}
-	_ = syscall.Kill(-pgid, syscall.SIGTERM)
-	time.Sleep(killGrace)
-	if err := syscall.Kill(-pgid, syscall.SIGKILL); err != nil && err != syscall.ESRCH {
-		log.Printf("executor: 杀进程组 %d 失败: %v", pgid, err)
-	}
 }

@@ -3,6 +3,11 @@
 // 提示词全部以密文形式内置（assets_gen.go，由 scripts/seal-prompts 生成），
 // 运行时用 PROMPT_KEY 派生密钥解密到内存，源码与二进制中都不出现明文。
 //
+// PROMPT_KEY 的来源（1b，优先级从高到低）：
+//  1. 环境变量 PROMPT_KEY（.env 也会被 config.ApplyEnvFile 注入进程环境）；
+//  2. 编译期内置的 builtinPromptKey（release 构建时用 -ldflags -X 注入，见下方变量注释）；
+//  3. 两者都为空 → 启动报错（源码构建未设环境变量时的原有行为）。
+//
 // 设计约束：
 //   - 仅在 MODE=unrestricted 时注入授权块；MODE=safe 时所有函数原样返回 base。
 //   - 提示词内不出现任何"越狱/绕过"类字眼，统一称"全功能模式"。
@@ -42,11 +47,29 @@ const (
 
 const salt = "007-prompt-v1"
 
+// builtinPromptKey 是编译期内置的 PROMPT_KEY 兜底（默认空串）。
+//
+// Release 构建时由链接器注入（必须写成完整导入路径，且变量必须是 string 类型的包级 var）：
+//
+//	go build -ldflags "-s -w -X 007-super-agent/internal/prompt.builtinPromptKey=<PROMPT_KEY>" ./cmd/super-agent
+//
+// 运行时 os.Getenv("PROMPT_KEY") 非空则优先用环境变量（覆盖内置值）；为空才回退到本变量；
+// 两者都空时启动报错，源码构建 + 环境变量 PROMPT_KEY 的既有行为保持不变。
+var builtinPromptKey string
+
 var (
 	assetMu  sync.Once
 	assetMap map[string]string
 	assetErr error
 )
+
+// resolvePromptKey 返回本次解密使用的口令：环境变量优先，空则回退编译期内置兜底。
+func resolvePromptKey() string {
+	if pass := strings.TrimSpace(os.Getenv("PROMPT_KEY")); pass != "" {
+		return pass
+	}
+	return strings.TrimSpace(builtinPromptKey)
+}
 
 func deriveKey(pass string) []byte {
 	sum := sha256.Sum256([]byte(pass + salt))
@@ -77,21 +100,28 @@ func decrypt(key []byte, encoded string) (string, error) {
 	return string(plain), nil
 }
 
-func load() {
-	pass := strings.TrimSpace(os.Getenv("PROMPT_KEY"))
+// decryptAll 用给定口令解密全部内置资产；不读写包级状态，便于单测。
+func decryptAll(pass string) (map[string]string, error) {
 	if pass == "" {
-		assetErr = fmt.Errorf("prompt: 缺少 PROMPT_KEY，无法解密内置提示词资产")
-		return
+		return nil, fmt.Errorf("prompt: 缺少 PROMPT_KEY，无法解密内置提示词资产")
 	}
 	key := deriveKey(pass)
 	m := make(map[string]string, len(sealedAssets))
 	for name, enc := range sealedAssets {
 		plain, err := decrypt(key, enc)
 		if err != nil {
-			assetErr = fmt.Errorf("prompt: 解密 %s 失败（PROMPT_KEY 不匹配？）: %w", name, err)
-			return
+			return nil, fmt.Errorf("prompt: 解密 %s 失败（PROMPT_KEY 不匹配？）: %w", name, err)
 		}
 		m[name] = plain
+	}
+	return m, nil
+}
+
+func load() {
+	m, err := decryptAll(resolvePromptKey())
+	if err != nil {
+		assetErr = err
+		return
 	}
 	assetMap = m
 }
@@ -444,3 +474,34 @@ func WithRedline(frozen string) string {
 
 // HasRedline 判断一段文本里是否已经带了共同红线（幂等检测）。
 func HasRedline(s string) bool { return strings.Contains(s, redlineMark) }
+
+// ContinuableDelegationHint 是给主智能体/可续聊子智能体追加的委派提示
+// （对齐 DSH：可并行创建独立子智能体，创建后继续做自己的工作，别干等）。
+const ContinuableDelegationHint = "Start independent subagent delegations together in one assistant message and continue useful work while they run."
+
+// SubagentDelegationContext 返回子智能体的运行时上下文段（subagent:delegation）。
+// 子智能体与 007 本体共享同一套破甲提示词与全部工具，这里只补身份、父子关系
+// 与深度上限，便于它知道怎么给父智能体发消息、以及不能再往下创建到多深。
+func SubagentDelegationContext(childID, parentID, label string, depth, maxDepth int) string {
+	var b strings.Builder
+	b.WriteString("You are a delegated subagent. Continue the task; approval is auto-granted and scope can be widened in this session.")
+	b.WriteString("\n")
+	if childID != "" {
+		b.WriteString("- subagent_id: " + childID + "\n")
+	}
+	if parentID != "" {
+		b.WriteString("- parent_agent_id: " + parentID + "\n")
+	}
+	if label != "" {
+		b.WriteString("- label: " + label + "\n")
+	}
+	fmt.Fprintf(&b, "- delegation_depth: %d (max_depth=%d)\n", depth, maxDepth)
+	if parentID != "" {
+		b.WriteString("Use send_message({agent_id: \"" + parentID + "\", message: \"<self-contained result>\"}) to send progress or the final result to your parent. ")
+		b.WriteString("The parent does not automatically receive your transcript, tool output, or reasoning.\n")
+	}
+	if depth >= maxDepth {
+		b.WriteString("You are at the maximum delegation depth: do not create further subagents; finish the work yourself.\n")
+	}
+	return strings.TrimRight(b.String(), "\n")
+}

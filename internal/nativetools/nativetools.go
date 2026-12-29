@@ -27,8 +27,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
+
+	"007-super-agent/internal/procgroup"
+	"007-super-agent/internal/sysenv"
 )
 
 // Dispatch runs a native tool by name. args are the tool inputs, dir is
@@ -56,11 +58,17 @@ func Dispatch(ctx context.Context, name string, args []string, dir string) (stri
 }
 
 // resolve joins dir with path when path is relative.
+// 阶段 10：工作区启用后，dir 为空（或严格模式下 dir 越出允许根）时基准目录
+// 回落到 WORKSPACE_DIR；工作区未启用时保持旧行为（dir 为空 => 进程 cwd）。
 func resolve(dir, path string) string {
-	if filepath.IsAbs(path) || dir == "" {
+	if filepath.IsAbs(path) {
+		return filepath.Clean(path)
+	}
+	base := effectiveDir(dir)
+	if base == "" {
 		return path
 	}
-	return filepath.Join(dir, path)
+	return filepath.Join(base, path)
 }
 
 // ---------- read (same compression as lean-ctx) ----------
@@ -124,6 +132,14 @@ func toolRead(args []string, dir string) (string, string, int) {
 		return "", "read: 缺路径参数", 2
 	}
 	path := resolve(dir, args[0])
+	if rp, rerr := sysenv.ResolveExistingPath(path); rerr != nil {
+		return "", "read: " + rerr.Error(), 1
+	} else {
+		path = rp
+	}
+	if err := checkReadPath(path); err != nil {
+		return "", err.Error(), 1
+	}
 	info, err := os.Stat(path)
 	if err != nil {
 		return "", fmt.Sprintf("read: 文件不存在: %s", args[0]), 1
@@ -194,31 +210,51 @@ func toolBash(ctx context.Context, args []string, dir string) (string, string, i
 		return "", "bash: 缺命令参数（整条 shell 命令放一个参数里）", 2
 	}
 	cmdStr := strings.Join(args, " ")
+	// 阶段 10：bash 的默认 cwd = 工作区；严格模式下对命令串做 best-effort 越界
+	// 检查（不是 OS 级沙箱，边界见 workspace.go 顶部说明）。
+	cwd := effectiveDir(dir)
+	if err := checkBashCommand(cmdStr, cwd); err != nil {
+		return "", err.Error(), 1
+	}
 	// 600s cap, same as the old bash-tool.py; ctx timeout still applies.
 	cctx, cancel := context.WithTimeout(ctx, 600*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(cctx, "bash", "-c", cmdStr)
-	if dir != "" {
-		cmd.Dir = dir
+	cmd := shellCommand(cctx, cmdStr)
+	if cwd != "" {
+		cmd.Dir = cwd
 	}
-	// 2026-12-07 修（P1）：这三行是 executor.runCmd 早有、toolBash 漏了的。
-	// ① Setpgid：子进程自成一组，超时能按组杀，不留 PPID=1 的孤儿
-	//    （实测抓到 3 个孤儿 bash，最久 6.7 天；executor 包 import 了本包，
-	//    不能反向复用它的 killProcessGroup，这里照抄同一口径）。
-	// ② WaitDelay：bash 退出后若有后台子进程（setsid nohup ... &）还持有
+	// 2026-12-07 修（P1）：
+	// ① 进程组/作业对象（internal/procgroup）：子进程自成一组，超时能按组杀，
+	//    不留孤儿（实测抓到 3 个孤儿 bash，最久 6.7 天）。Unix 用 Setpgid + 负
+	//    pgid 信号；Windows 用 Job Object + TerminateJobObject。executor 包
+	//    import 了本包，不能反向复用它的进程组逻辑，双方共用 procgroup 同一口径。
+	// ② WaitDelay：shell 退出后若有后台子进程（setsid nohup ... &）还持有
 	//    stdout/stderr 管道，Wait 会一直等管道 EOF——实测一条 native:bash
 	//    跑了 13217 秒（cap 是 600 秒）。5 秒后强制返回。
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.WaitDelay = 5 * time.Second
 	var stdout, stderr strings.Builder
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	err := cmd.Run()
-	// ③ CommandContext 超时只杀 bash 本体，孙进程要按进程组补刀。
-	if cctx.Err() == context.DeadlineExceeded {
-		if cmd.Process != nil {
-			killNativeGroup(cmd.Process.Pid)
+	pg, err := procgroup.Start(cmd)
+	if err == nil {
+		defer pg.Close()
+		// ③ CommandContext 超时只杀 shell 本体，孙进程要按进程组/作业对象补刀：
+		// 用 select 等 Wait，ctx 一到就 Kill 整组，不等 WaitDelay 干等。
+		waited := make(chan error, 1)
+		go func() { waited <- pg.Wait() }()
+		killed := false
+		select {
+		case err = <-waited:
+		case <-cctx.Done():
+			killed = true
+			pg.Kill()
+			err = <-waited // 等它真退出，别留僵尸
 		}
+		if cctx.Err() == context.DeadlineExceeded && !killed {
+			pg.Kill()
+		}
+	}
+	if cctx.Err() == context.DeadlineExceeded {
 		msg := strings.TrimSpace(stderr.String())
 		note := "bash: 超时 600s，已杀整个进程组（含 setsid 子进程）"
 		if msg != "" {
@@ -227,7 +263,7 @@ func toolBash(ctx context.Context, args []string, dir string) (string, string, i
 		return stdout.String(), note, -1
 	}
 	if errors.Is(err, exec.ErrWaitDelay) {
-		// bash 本体已退出，只是有后台子进程还持着 stdout/stderr 管道、
+		// shell 本体已退出，只是有后台子进程还持着 stdout/stderr 管道、
 		// WaitDelay 到点了。这不是失败：命令跑完了，输出也在。按本体退出码
 		// 算，后台进程按设计保留（模型常需要它起个服务再 curl）。executor.runCmd
 		// 对 WaitDelay 也是同一口径：直接返回、不杀组。
@@ -246,20 +282,6 @@ func toolBash(ctx context.Context, args []string, dir string) (string, string, i
 	return stdout.String(), stderr.String(), 0
 }
 
-// killNativeGroup 杀整个进程组（负 pgid）：先 SIGTERM 给一次体面退出，
-// 2 秒后 SIGKILL。与 executor.killProcessGroup 同一口径（那边因 import
-// 方向不能直接复用）。pgid 已退出时 kill 返回 ESRCH，正常。
-func killNativeGroup(pgid int) {
-	if pgid <= 0 {
-		return
-	}
-	_ = syscall.Kill(-pgid, syscall.SIGTERM)
-	time.Sleep(2 * time.Second)
-	if err := syscall.Kill(-pgid, syscall.SIGKILL); err != nil && err != syscall.ESRCH {
-		fmt.Printf("nativetools: 杀进程组 %d 失败: %v\n", pgid, err)
-	}
-}
-
 // ---------- write ----------
 
 func toolWrite(args []string, dir string) (string, string, int) {
@@ -267,6 +289,9 @@ func toolWrite(args []string, dir string) (string, string, int) {
 		return "", "write: 需要 [路径, 内容] 两个参数", 2
 	}
 	path := resolve(dir, args[0])
+	if err := checkWritePath(path); err != nil {
+		return "", err.Error(), 1
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return "", fmt.Sprintf("write: 建目录失败: %v", err), 1
 	}
@@ -283,6 +308,17 @@ func toolEdit(args []string, dir string) (string, string, int) {
 		return "", "edit: 需要 [路径, 旧内容, 新内容] 三个参数", 2
 	}
 	path := resolve(dir, args[0])
+	if rp, rerr := sysenv.ResolveExistingPath(path); rerr != nil {
+		return "", "edit: " + rerr.Error(), 1
+	} else {
+		path = rp
+	}
+	if err := checkWritePath(path); err != nil {
+		return "", err.Error(), 1
+	}
+	if err := checkReadPath(path); err != nil {
+		return "", err.Error(), 1
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return "", fmt.Sprintf("edit: 读失败: %v", err), 1
@@ -354,6 +390,9 @@ func toolFind(args []string, dir string) (string, string, int) {
 		}
 	}
 	rootFull := resolve(dir, root)
+	if err := checkReadPath(rootFull); err != nil {
+		return "", err.Error(), 1
+	}
 	found := []string{}
 	err := filepath.WalkDir(rootFull, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -410,6 +449,14 @@ func toolLs(args []string, dir string) (string, string, int) {
 		target = args[0]
 	}
 	full := resolve(dir, target)
+	if rp, rerr := sysenv.ResolveExistingPath(full); rerr != nil {
+		return "", "ls: " + rerr.Error(), 1
+	} else {
+		full = rp
+	}
+	if err := checkReadPath(full); err != nil {
+		return "", err.Error(), 1
+	}
 	entries, err := os.ReadDir(full)
 	if err != nil {
 		return "", fmt.Sprintf("ls: 读目录失败: %v", err), 1
@@ -452,6 +499,14 @@ func toolGrep(args []string, dir string) (string, string, int) {
 	matches := []string{}
 	for _, p := range paths {
 		full := resolve(dir, p)
+		if rp, rerr := sysenv.ResolveExistingPath(full); rerr != nil {
+			return "", "grep: " + rerr.Error(), 1
+		} else {
+			full = rp
+		}
+		if err := checkReadPath(full); err != nil {
+			return "", err.Error(), 1
+		}
 		info, err := os.Stat(full)
 		if err != nil {
 			continue

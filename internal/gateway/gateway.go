@@ -32,7 +32,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -76,6 +75,9 @@ type Envelope struct {
 	TS         string `json:"ts"`                    // RFC3339 UTC
 	Seq        int64  `json:"seq,omitempty"`         // 发信方给的入站序号；0 表示没给，不做去重
 	SessionKey string `json:"session_key,omitempty"` // 跨任务会话 key（如 wecom:<door_id>）；空表示全新会话，不读写 state
+	// GroupID 是协作群 root 任务号（阶段 13）：子智能体结算唤醒父任务、
+	// 群聊发给主智能体的新轮都带着它，新任务仍落在同一个协作群里。
+	GroupID string `json:"group_id,omitempty"`
 }
 
 // Receipt 是立即返回的回执（不等待执行结果）。
@@ -140,6 +142,46 @@ type SessionView interface {
 	SessionDetail(key string, n int) any
 	Rename(key, title string) error
 	Delete(key string) error
+	// MarkRead 标记会话已查看（POST /sessions/<key>/read）：侧栏未读绿点变白点。
+	MarkRead(key string) error
+}
+
+// SubagentView 是协作群聊的数据/动作接口（阶段 13，由 daemon 适配实现）。
+// 返回 any 由 gateway 直接 JSON 编码，避免 gateway 反向依赖 subagent 包。
+type SubagentView interface {
+	// GroupDetail 返回协作群成员 + 最近事件（GET /groups/<root>）。
+	GroupDetail(rootID string) any
+	// GroupPost 处理群输入框发言：不带 @ 发给主智能体；@ 子智能体走 send_message。
+	// 返回 JSON 可编码的结果；error 时按 400 返回中文提示。
+	GroupPost(rootID, text string) (any, error)
+	// GroupInterrupt 请求停止某成员当前轮（POST /groups/<root>/members/<id>/interrupt）。
+	GroupInterrupt(rootID, memberID string) (any, error)
+}
+
+// ToolboxView 是「工具配置箱」视图（阶段 21，main 启动时接 toolbox 适配器）：
+// 检测 Release 备份的 36 个推荐工具是否已部署/可调用，并按需下载补装。
+// ToolboxInstallRequest 是 POST /toolbox/install 的请求体。
+type ToolboxInstallRequest struct {
+	IDs          []string `json:"ids"`
+	AllMissing   bool     `json:"all_missing"`
+	All          bool     `json:"all"`
+	DownloadOnly bool     `json:"download_only"`
+}
+
+type ToolboxView interface {
+	// Check 返回 36 项检测报告（GET /toolbox/check）。
+	Check() any
+	// Install 启动后台安装：ids 指定工具；allMissing 补齐缺失的便携/库类工具；
+	// all 一键安装全部（含安装器类静默安装）；downloadOnly 只下载安装包。
+	Install(req ToolboxInstallRequest) error
+}
+
+// EnvView 是环境自检 / 自动修复视图（阶段 17，main 启动时接 toolenv 适配器）。
+type EnvView interface {
+	// Doctor 返回当前环境自检报告（不下载；GET /env/doctor）。
+	Doctor() any
+	// Repair 在后台启动缺失组件的自动补装（POST /env/repair）；已在修复中不重复启动。
+	Repair() error
 }
 
 // Gateway 是双车道入口网关：HTTP 收信 → 落盘/合并/排队 → 双车道处理。
@@ -170,6 +212,9 @@ type Gateway struct {
 	uploadDir string       // 附件落盘目录；空时 /upload 返回 503
 	inspect   InspectView  // 工具/skills/capabilities 只读清单
 	settings  SettingsView // 白名单配置读写
+	subagents SubagentView // 协作群聊（阶段 13）；nil 时 /groups 返回 404
+	env       EnvView      // 环境自检/自动修复（阶段 17）；nil 时 /env/* 返回 404
+	toolbox   ToolboxView  // 工具配置箱（阶段 21）；nil 时 /toolbox/* 返回 404
 	events    *eventBus    // 任务开始/结束事件（SSE）
 
 	stop chan struct{}
@@ -190,6 +235,30 @@ func (g *Gateway) SetInspectView(v InspectView) { g.inspect = v }
 
 // SetSettingsView 注入配置读写。
 func (g *Gateway) SetSettingsView(v SettingsView) { g.settings = v }
+
+// SetSubagentView 注入协作群聊视图（main 启动时接 daemon 适配器）。
+func (g *Gateway) SetSubagentView(v SubagentView) { g.subagents = v }
+
+// SetEnvView 注入环境自检/修复视图（main 启动时接 toolenv 适配器）。
+func (g *Gateway) SetEnvView(v EnvView) { g.env = v }
+
+// SetToolboxView 注入工具配置箱视图（main 启动时接 toolbox 适配器）。
+func (g *Gateway) SetToolboxView(v ToolboxView) { g.toolbox = v }
+
+// Submit 把一条任务信封直接推进网关队列（等价于 POST /wake 的入队段）：
+// 子智能体结算唤醒父任务、群聊发给主智能体都用它，复用同一套防抖/车道/持久化。
+func (g *Gateway) Submit(env Envelope) (merged, full bool, err error) {
+	if env.TaskID == "" || strings.TrimSpace(env.Text) == "" {
+		return false, false, fmt.Errorf("gateway: task_id 与 text 必填")
+	}
+	if err := validateTaskID(env.TaskID); err != nil {
+		return false, false, err
+	}
+	if env.TS == "" {
+		env.TS = time.Now().UTC().Format(time.RFC3339)
+	}
+	return g.enqueue(env)
+}
 
 // InFlight 返回正在跑 + 排队中的任务数（重启前检查）。
 func (g *Gateway) InFlight() int {
@@ -263,6 +332,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.serveSessionMutate(w, r)
 		return
 	}
+	if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/sessions/") && strings.HasSuffix(r.URL.Path, "/read") {
+		g.serveSessionRead(w, r)
+		return
+	}
 	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/sessions") {
 		g.serveSessions(w, r)
 		return
@@ -294,6 +367,26 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodGet && r.URL.Path == "/events" {
 		g.serveEvents(w, r)
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, "/groups/") || r.URL.Path == "/groups" {
+		g.serveGroups(w, r)
+		return
+	}
+	if r.Method == http.MethodGet && r.URL.Path == "/env/doctor" {
+		g.serveEnvDoctor(w, r)
+		return
+	}
+	if r.Method == http.MethodPost && r.URL.Path == "/env/repair" {
+		g.serveEnvRepair(w, r)
+		return
+	}
+	if r.Method == http.MethodGet && r.URL.Path == "/toolbox/check" {
+		g.serveToolboxCheck(w, r)
+		return
+	}
+	if r.Method == http.MethodPost && r.URL.Path == "/toolbox/install" {
+		g.serveToolboxInstall(w, r)
 		return
 	}
 	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/assets/") {
@@ -338,6 +431,12 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if env.TaskID == "" || strings.TrimSpace(env.Text) == "" {
 		http.Error(w, "task_id and text are required", http.StatusBadRequest)
+		return
+	}
+	// Windows 上 task_id 会作为文件名/目录名使用：拒绝空、./..、非法字符、
+	// 控制字符、尾随点/空格、DOS 保留设备名与超长（>120）。Unix 保持既有口径。
+	if err := validateTaskID(env.TaskID); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	// 050 号：task_id 超长（>200 字符）直接 400。artifacts 目录按 task_id 建，
@@ -544,11 +643,11 @@ func truncateAppended(s string) string {
 }
 
 // safeTaskID 把 task_id 清成文件名安全串（G2-23 号回执文件名用）：
-// "/"、"\"、".." 都换成 "_"，防目录穿越；空串时用 "notask"。
+// 清洗口径走平台函数 sanitizePathComponent（Unix："/"、"\"、".." → "_"；
+// Windows 另外处理 <>:"|?*、控制字符、尾随点/空格、保留设备名与长度）；
+// 空串时用 "notask"。
 func safeTaskID(taskID string) string {
-	safe := strings.ReplaceAll(taskID, "/", "_")
-	safe = strings.ReplaceAll(safe, "\\", "_")
-	safe = strings.ReplaceAll(safe, "..", "_")
+	safe := sanitizePathComponent(taskID)
 	if safe == "" {
 		safe = "notask"
 	}
@@ -733,9 +832,7 @@ func (g *Gateway) finish(it *pendingItem, panicked bool) {
 // 目录不存在时 MkdirAll；写失败只记日志，不阻塞 finish。task_id 进路径前先清掉
 // 分隔符，防目录穿越；文件里的 task_id 仍写原值。
 func writePlanState(dataDir, taskID, status string) {
-	safe := strings.ReplaceAll(taskID, "/", "_")
-	safe = strings.ReplaceAll(safe, "\\", "_")
-	safe = strings.ReplaceAll(safe, "..", "_")
+	safe := sanitizePathComponent(taskID)
 	dir := filepath.Join(dataDir, "sessions", safe)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		log.Printf("gateway plan_state task=%s: 建目录失败: %v", taskID, err)
@@ -861,11 +958,17 @@ func (g *Gateway) sweepStale() {
 	}
 	for _, r := range pending {
 		g.mu.Lock()
-		_, inMem := g.pending[r.TaskID]
+		_, inPending := g.pending[r.TaskID]
+		_, inRunning := g.running[r.TaskID]
 		g.mu.Unlock()
-		if !inMem {
-			g.enqueueReplay(r)
+		// 内存里已有（待处理）或已被 take() 取走正在跑（running 表）都算在册：
+		// take() 会把行从 pending 摘走、再标 RUNNING；若这里只看 pending，
+		// 在「已 take、ledger 还没标 RUNNING」的窗口里会把同一行再 enqueue 一次，
+		// 造成同一任务被派发两遍（CI 上 TestSweepStale 出现过 calls=3）。
+		if inPending || inRunning {
+			continue
 		}
+		g.enqueueReplay(r)
 	}
 }
 
@@ -1056,8 +1159,8 @@ func (g *Gateway) serveRestart(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	cmd := exec.Command("systemd-run", "--on-active=2", "--unit=super-agent-restart", "systemctl", "restart", "super-agent")
-	out, err := cmd.CombinedOutput()
+	// 平台重启：Unix 保持 systemd-run 调度；Windows 经服务管理器 Stop → Start。
+	out, err := restartService()
 	w.Header().Set("Content-Type", "application/json")
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
@@ -1065,6 +1168,206 @@ func (g *Gateway) serveRestart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "restart_in": "2s"})
+}
+
+// serveGroups 处理协作群聊接口：
+//
+//	GET  /groups/<root>                            群详情（成员 + 事件流）
+//	POST /groups/<root>/messages {text}            群发言（默认→主；@→子智能体 send_message）
+//	POST /groups/<root>/members/<member>/interrupt 请求停止某子智能体当前轮
+func (g *Gateway) serveGroups(w http.ResponseWriter, r *http.Request) {
+	if g.subagents == nil {
+		http.NotFound(w, r)
+		return
+	}
+	rest := strings.TrimPrefix(r.URL.Path, "/groups")
+	rest = strings.TrimPrefix(rest, "/")
+	if rest == "" {
+		http.NotFound(w, r)
+		return
+	}
+	// /groups/<root>/members/<member>/interrupt
+	if r.Method == http.MethodPost && strings.Contains(rest, "/members/") && strings.HasSuffix(rest, "/interrupt") {
+		mid := strings.TrimPrefix(rest, "")
+		i := strings.Index(mid, "/members/")
+		root := mid[:i]
+		tail := strings.TrimPrefix(mid[i+len("/members/"):], "")
+		tail = strings.TrimSuffix(tail, "/interrupt")
+		if unescaped, err := url.PathUnescape(tail); err == nil {
+			tail = unescaped
+		}
+		if root == "" || tail == "" {
+			http.Error(w, "bad group member", http.StatusBadRequest)
+			return
+		}
+		res, err := g.subagents.GroupInterrupt(root, tail)
+		g.writeGroupResult(w, res, err)
+		return
+	}
+	i := strings.Index(rest, "/")
+	if i < 0 {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		root := rest
+		if unescaped, err := url.PathUnescape(root); err == nil {
+			root = unescaped
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(g.subagents.GroupDetail(root))
+		return
+	}
+	root, action := rest[:i], rest[i+1:]
+	if unescaped, err := url.PathUnescape(root); err == nil {
+		root = unescaped
+	}
+	if action != "messages" || r.Method != http.MethodPost {
+		http.NotFound(w, r)
+		return
+	}
+	var body struct {
+		Text string `json:"text"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(body.Text) == "" {
+		g.writeGroupResult(w, nil, fmt.Errorf("消息不能为空，未发送"))
+		return
+	}
+	res, err := g.subagents.GroupPost(root, body.Text)
+	g.writeGroupResult(w, res, err)
+}
+
+// writeGroupResult 把群聊接口结果写成 JSON；error 用 400 + 中文提示。
+func (g *Gateway) writeGroupResult(w http.ResponseWriter, res any, err error) {
+	w.Header().Set("Content-Type", "application/json")
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if res == nil {
+		res = map[string]any{"ok": true}
+	}
+	_ = json.NewEncoder(w).Encode(res)
+}
+
+// PublishGroupEvent 广播一条协作群聊事件（SSE type=group）。
+// 事件体约定带 group_id / member_id / member_label / kind（text/tool_call/
+// tool_result/system/settle/status）。
+func (g *Gateway) PublishGroupEvent(ev map[string]any) {
+	if g.events == nil || ev == nil {
+		return
+	}
+	cp := make(map[string]any, len(ev)+1)
+	for k, v := range ev {
+		cp[k] = v
+	}
+	cp["type"] = "group"
+	msg, err := json.Marshal(cp)
+	if err != nil {
+		return
+	}
+	g.events.publish(msg)
+}
+
+// PublishEnvEvent 广播一条环境自检/自动补装进度事件（SSE type=env）。
+func (g *Gateway) PublishEnvEvent(ev map[string]any) {
+	if g.events == nil || ev == nil {
+		return
+	}
+	cp := make(map[string]any, len(ev)+1)
+	for k, v := range ev {
+		cp[k] = v
+	}
+	cp["type"] = "env"
+	msg, err := json.Marshal(cp)
+	if err != nil {
+		return
+	}
+	g.events.publish(msg)
+}
+
+// serveEnvDoctor 返回环境自检报告（GET /env/doctor）。
+func (g *Gateway) serveEnvDoctor(w http.ResponseWriter, r *http.Request) {
+	if g.env == nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(g.env.Doctor())
+}
+
+// serveEnvRepair 触发缺失组件自动补装（POST /env/repair，后台执行）。
+func (g *Gateway) serveEnvRepair(w http.ResponseWriter, r *http.Request) {
+	if g.env == nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if err := g.env.Repair(); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "started": true})
+}
+
+// PublishToolboxEvent 广播一条工具配置箱进度事件（SSE type=toolbox）。
+func (g *Gateway) PublishToolboxEvent(ev map[string]any) {
+	if g.events == nil || ev == nil {
+		return
+	}
+	cp := make(map[string]any, len(ev)+1)
+	for k, v := range ev {
+		cp[k] = v
+	}
+	cp["type"] = "toolbox"
+	msg, err := json.Marshal(cp)
+	if err != nil {
+		return
+	}
+	g.events.publish(msg)
+}
+
+// serveToolboxCheck 返回 36 项推荐工具的检测报告（GET /toolbox/check）。
+func (g *Gateway) serveToolboxCheck(w http.ResponseWriter, r *http.Request) {
+	if g.toolbox == nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(g.toolbox.Check())
+}
+
+// serveToolboxInstall 启动下载/部署任务（POST /toolbox/install）：
+// body {"ids":["re-ghidra"],"all_missing":false,"all":false,"download_only":false}。
+func (g *Gateway) serveToolboxInstall(w http.ResponseWriter, r *http.Request) {
+	if g.toolbox == nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	var body ToolboxInstallRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "请求 JSON 无效"})
+		return
+	}
+	if len(body.IDs) == 0 && !body.AllMissing && !body.All {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "请选择要安装的工具，或使用一键补齐 / 一键安装全部"})
+		return
+	}
+	if err := g.toolbox.Install(body); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "started": true})
 }
 
 // PublishThinking 广播一条"思考"（模型思维链摘要）。
@@ -1129,6 +1432,31 @@ func (g *Gateway) serveEvents(w http.ResponseWriter, r *http.Request) {
 			fl.Flush()
 		}
 	}
+}
+
+// serveSessionRead 处理 POST /sessions/<key>/read：标记会话已查看（未读绿点 → 白点）。
+func (g *Gateway) serveSessionRead(w http.ResponseWriter, r *http.Request) {
+	if g.sessions == nil {
+		http.NotFound(w, r)
+		return
+	}
+	key := strings.TrimPrefix(r.URL.Path, "/sessions/")
+	key = strings.TrimSuffix(key, "/read")
+	key = strings.TrimSuffix(key, "/")
+	if key == "" {
+		http.NotFound(w, r)
+		return
+	}
+	if unescaped, err := url.PathUnescape(key); err == nil {
+		key = unescaped
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if err := g.sessions.MarkRead(key); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "read": key})
 }
 
 // serveSessionMutate 处理 PATCH（重命名）与 DELETE（删除）会话。

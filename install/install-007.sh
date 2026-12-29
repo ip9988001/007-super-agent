@@ -109,17 +109,6 @@ else
   echo "ops/security not found in private repo, vuln timer skipped"
 fi
 
-echo "=== 8b. gateway watchdog timer (Line A P0) ==="
-if [ -f "$PRIV_ROOT/install/gateway-watchdog.service" ]; then
-  cp "$PRIV_ROOT/install/gateway-watchdog.service" /etc/systemd/system/gateway-watchdog.service
-  cp "$PRIV_ROOT/install/gateway-watchdog.timer" /etc/systemd/system/gateway-watchdog.timer
-  systemctl daemon-reload
-  systemctl enable --now gateway-watchdog.timer
-  echo "gateway watchdog timer enabled (every 5 min)"
-else
-  echo "install/gateway-watchdog.service not found in private repo, watchdog timer skipped"
-fi
-
 echo "=== 9. verify ==="
 sleep 8
 echo "status: $(systemctl is-active super-agent)"

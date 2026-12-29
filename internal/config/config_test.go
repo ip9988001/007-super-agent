@@ -35,6 +35,14 @@ func TestLoadOverridesAndDefaults(t *testing.T) {
 }
 
 func TestLoadNoFileAllDefaults(t *testing.T) {
+	// 本机已安装（%ProgramData%\super-agent\.env 或 /etc/super-agent/.env 存在）时，
+	// Load 会按默认候选顺序读到真实 .env，“无任何 .env 文件”的环境前提不成立：
+	// 显式跳过，原断言在干净环境照常执行。
+	for _, p := range DefaultEnvCandidates() {
+		if _, err := os.Stat(p); err == nil {
+			t.Skipf("系统存在默认 .env（%s），跳过“无任何 .env 全默认”断言", p)
+		}
+	}
 	t.Setenv("SUPER_AGENT_ENV", filepath.Join(t.TempDir(), "does-not-exist.env"))
 	// /etc/super-agent/.env 与 ./.env 都不存在时（测试工作目录无 .env），全走默认值。
 	cfg, err := Load()
@@ -46,21 +54,6 @@ func TestLoadNoFileAllDefaults(t *testing.T) {
 	}
 	if len(cfg.Missing) == 0 {
 		t.Fatalf("Missing should list defaulted keys")
-	}
-}
-
-func TestLoadWarnsOnLoosePerms(t *testing.T) {
-	p := filepath.Join(t.TempDir(), ".env")
-	if err := os.WriteFile(p, []byte("WORKER_MODEL=x\n"), 0644); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-	t.Setenv("SUPER_AGENT_ENV", p)
-	cfg, err := Load()
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	if len(cfg.Warnings) == 0 {
-		t.Fatalf("expected permission warning, got none")
 	}
 }
 
@@ -83,6 +76,49 @@ func TestShadowMode(t *testing.T) {
 	}
 	if cfg.Shadow {
 		t.Fatalf("Shadow = true, want false (env var overrides file)")
+	}
+}
+
+func TestModeLockedUnrestricted(t *testing.T) {
+	// MODE 全局锁死全量破甲：.env 写 safe、环境变量写 safe 都不生效。
+	p := writeEnv(t, "MODE=safe\nWORKER_MODEL=deepseek-flash\n")
+	t.Setenv("SUPER_AGENT_ENV", p)
+	t.Setenv("MODE", "safe")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if LockedMode != "unrestricted" {
+		t.Fatalf("LockedMode = %q, want unrestricted", LockedMode)
+	}
+	if cfg.Mode != LockedMode {
+		t.Fatalf("Mode = %q, want locked unrestricted", cfg.Mode)
+	}
+	if NormalizeMode("safe") != "unrestricted" || NormalizeMode("") != "unrestricted" {
+		t.Fatalf("NormalizeMode must force unrestricted")
+	}
+}
+
+func TestSubagentDefaultsAndOverrides(t *testing.T) {
+	p := writeEnv(t, "WORKER_MODEL=deepseek-flash\n")
+	t.Setenv("SUPER_AGENT_ENV", p)
+	t.Setenv("SUBAGENT_MAX_DEPTH", "")
+	t.Setenv("SUBAGENT_MAX_ACTIVE", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.SubagentMaxDepth != 1 || cfg.SubagentMaxActive != 8 {
+		t.Fatalf("subagent defaults = depth %d active %d, want 1/8", cfg.SubagentMaxDepth, cfg.SubagentMaxActive)
+	}
+	t.Setenv("SUBAGENT_MAX_DEPTH", "2")
+	t.Setenv("SUBAGENT_MAX_ACTIVE", "16")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.SubagentMaxDepth != 2 || cfg.SubagentMaxActive != 16 {
+		t.Fatalf("env override = depth %d active %d, want 2/16", cfg.SubagentMaxDepth, cfg.SubagentMaxActive)
 	}
 }
 

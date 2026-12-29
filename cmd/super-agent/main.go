@@ -18,9 +18,9 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"007-super-agent/internal/account"
@@ -33,12 +33,17 @@ import (
 	"007-super-agent/internal/ledger"
 	"007-super-agent/internal/llm"
 	"007-super-agent/internal/memory"
+	"007-super-agent/internal/nativetools"
 	"007-super-agent/internal/prompt"
 	"007-super-agent/internal/registry"
 	"007-super-agent/internal/registrysync"
 	"007-super-agent/internal/retrieval"
 	"007-super-agent/internal/sanitize"
 	"007-super-agent/internal/selfevolve"
+	"007-super-agent/internal/subagent"
+	"007-super-agent/internal/sysenv"
+	"007-super-agent/internal/toolbox"
+	"007-super-agent/internal/toolenv"
 	"007-super-agent/internal/triage"
 	"007-super-agent/internal/watchdog"
 )
@@ -70,6 +75,7 @@ type daemon struct {
 	modelCall  triage.ModelCallFunc // 保留：分诊已从守护进程路径拆走，生产不再调 Triage；本字段仅测试桩用（main_direct_test.go）
 	session    string
 	shadow     bool
+	sub        *subRuntime // 子智能体运行时接线（阶段 13）；nil=未接线
 }
 
 func newSessionID() string {
@@ -83,6 +89,10 @@ func newSessionID() string {
 // 不经模型选择——模型漏记也不丢。L1 写失败只记日志，不阻塞回执。
 func (d *daemon) handle(env gateway.Envelope) string {
 	start := time.Now()
+	if d.sub != nil {
+		d.sub.beginTask(env)
+		defer d.sub.endTask(env.TaskID)
+	}
 	route, toolID, status := d.handleInner(env)
 	line := fmt.Sprintf("task %s route=%s tool=%s status=%s duration_ms=%d",
 		env.TaskID, route, toolID, status, time.Since(start).Milliseconds())
@@ -112,9 +122,11 @@ func (d *daemon) handleInner(env gateway.Envelope) (route, toolID, status string
 	// 原话前面（context + "\n---\n" + "用户新消息：" + text），前缀匹配与
 	// 长度判定必须用切出来的这一段；整段原话仍然原样交给模型。
 	cmdText := agent.RouteText(env.Text)
+	// 全功能路径门禁：运行时 MODE 已全局锁定 unrestricted，但影子模式仍只记不跑。
+	full := prompt.Enabled(d.mode) && !d.shadow
 	// ①.6 本地优先路由：把「用 rea …/审计一下 …/seo 体检 …」这类说法
 	// 归一成显式前缀，后面各关（直出五道闸门、指名能力）就都能认出来。
-	if d.route && prompt.Enabled(d.mode) {
+	if d.route && full {
 		if norm, hit := normalizeRoute(cmdText); hit {
 			log.Printf("task=%s route_alias %q -> %q", env.TaskID, cmdText, norm)
 			cmdText = norm
@@ -133,7 +145,7 @@ func (d *daemon) handleInner(env gateway.Envelope) (route, toolID, status string
 	}
 	// ②.6 方案讨论近路（P1）：用户要"先讨论/给方案"时不写任务书、不调工具，
 	// 一次调用直接出讨论稿——主循环的任务书环节正是这类内容的拒答点。
-	if d.plan && prompt.Enabled(d.mode) && planTalk(cmdText) {
+	if d.plan && full && planTalk(cmdText) {
 		if st, ok := d.answerPlan(env, cmdText); ok {
 			return "DIRECT", "plan", st
 		}
@@ -148,8 +160,8 @@ func (d *daemon) handleInner(env gateway.Envelope) (route, toolID, status string
 	// 但把「按哪几份能力文件做 + 踩过的坑」直接写进任务文本，省掉模型
 	// 自己 expand 两轮（每轮重发约 8,066 token）。
 	hinted := false
-	if d.route && prompt.Enabled(d.mode) {
-		if h, ok := capabilityHint(cmdText); ok {
+	if d.route && full {
+		if h, ok := capabilityHint(cmdText, d.capabilityRoot()); ok {
 			env.Text = h
 			hinted = true
 			log.Printf("task=%s route_hint prefix_matched len=%d", env.TaskID, len([]rune(h)))
@@ -163,7 +175,7 @@ func (d *daemon) handleInner(env gateway.Envelope) (route, toolID, status string
 	// 只在全功能模式生成（safe 档保持改造前的裸原话，golden 基线靠这条不变）。
 	// 关键收益：执行环节第一次知道自己的 taskID，能写对 data/workspace/<taskID>/report.md。
 	var memPtr *string
-	if prompt.Enabled(d.mode) {
+	if full {
 		// 真原话存档：改写会把敏感表述换掉，原话只留档不进 prompt（可追溯，
 		// 又不会把敏感词重新送回模型）。
 		facts := []string{}
@@ -200,7 +212,7 @@ func (d *daemon) handleInner(env gateway.Envelope) (route, toolID, status string
 //
 // 门禁与 tryTier0 同构：开关打开 且 MODE=unrestricted 且主循环已接线。
 func (d *daemon) tryDirect(env gateway.Envelope, cmdText string) (status string, ok bool) {
-	if !d.direct || !prompt.Enabled(d.mode) || d.ag == nil {
+	if !d.direct || d.shadow || !prompt.Enabled(d.mode) || d.ag == nil {
 		return "", false
 	}
 	if !chatOnly(cmdText) {
@@ -228,7 +240,7 @@ func (d *daemon) tryDirect(env gateway.Envelope, cmdText string) (status string,
 // 门禁三重：开关打开 且 MODE=unrestricted 且主循环已接线（d.ag 非 nil）。
 // safe 档在这里就返回，一行业务逻辑都不跑。
 func (d *daemon) tryTier0(env gateway.Envelope, cmdText string) (toolID, status string, ok bool) {
-	if !d.tier0 || !prompt.Enabled(d.mode) || d.ag == nil || d.reg == nil {
+	if !d.tier0 || d.shadow || !prompt.Enabled(d.mode) || d.ag == nil || d.reg == nil {
 		return "", "", false
 	}
 	prefix, tid, rest, hit := triage.Tier0Direct(d.reg, cmdText)
@@ -348,6 +360,14 @@ func (d *daemon) runAgent(env gateway.Envelope, memSummary *string) string {
 		return "agent_error"
 	}
 	log.Printf("task=%s agent status=%s steps=%d", env.TaskID, res.Status, res.CompletedSteps)
+	// 协作群聊：主智能体最终回复作为文本气泡广播（群 root = GroupID 或本次任务号）。
+	if d.sub != nil && res.ReplyDraft != "" {
+		root := env.GroupID
+		if root == "" {
+			root = env.TaskID
+		}
+		d.sub.EmitMainReply(root, res.ReplyDraft)
+	}
 	return res.Status
 }
 
@@ -433,29 +453,93 @@ func main() {
 		return
 	}
 
+	// 子命令：svc —— 以 Windows 服务方式运行（由 SCM 启动；install/install-service.ps1
+	// 写入 binPath 的 "svc --name <服务名>"；--name 必须与 SCM 注册名一致）。
+	if flag.NArg() > 0 && flag.Arg(0) == "svc" {
+		runServiceCmd(flag.Args()[1:], *dataDirFlag, *listenFlag, *shadowFlag)
+		return
+	}
+
+	// L3 一次性子命令（计划任务 / 健康门 / 任务计划生成）：见 oneshot.go / taskplan.go。
+	if flag.NArg() > 0 && dispatchOneShot(flag.Arg(0), flag.Args()[1:], *dataDirFlag) {
+		return
+	}
+
+	// 交互式守护进程：行为与改造前一致（信号在 runDaemon 内监听）。
+	runDaemon(context.Background(), *shadowFlag, *dataDirFlag, *listenFlag)
+}
+
+// setupWorkspace 应用阶段 10 的工作区配置：建目录、切进程 cwd、把工作区/白名单
+// 注入 nativetools 路径围栏与 executor 默认工作目录。WorkspaceDir 为空（非 Windows
+// 默认）时保持旧行为，返回 ""。建目录或 chdir 失败只记日志不 fatal：围栏与默认
+// 目录仍按配置生效（后续写工作区会得到清晰的建目录失败错误），服务不因此起不来。
+func setupWorkspace(cfg *config.Config, dataDir string) string {
+	wsDir := cfg.ResolveWorkspaceDir()
+	if wsDir == "" {
+		return ""
+	}
+	nativetools.SetWorkspace(wsDir, cfg.WorkspaceStrict, cfg.WorkspaceAllow)
+	nativetools.SetWorkspaceDataDir(dataDir)
+	nativetools.SetWorkspaceReadStrict(cfg.WorkspaceStrictRead)
+	executor.SetWorkspaceDir(wsDir)
+	if err := os.MkdirAll(wsDir, 0o755); err != nil {
+		log.Printf("workspace: mkdir %s failed: %v (工具仍按该目录解析相对路径，围栏照常生效)", wsDir, err)
+		return wsDir
+	}
+	if err := os.Chdir(wsDir); err != nil {
+		log.Printf("workspace: chdir %s failed: %v", wsDir, err)
+		return wsDir
+	}
+	log.Printf("workspace ready: dir=%s strict=%v strict_read=%v allow=%v data_dir=%s (bash 围栏 best-effort，非 OS 级沙箱)",
+		wsDir, cfg.WorkspaceStrict, cfg.WorkspaceStrictRead, cfg.WorkspaceAllow, dataDir)
+	return wsDir
+}
+
+// runDaemon 是守护进程主体：接线完成后阻塞运行，直到 ctx 被取消（Windows 服务
+// Stop/Shutdown）或收到平台信号，然后统一做优雅关停（取消后台循环、HTTP Shutdown、
+// gw.Stop、账本与日志文件随 defer 收尾）后返回。交互式与服务化共用这一段代码。
+func runDaemon(ctx context.Context, shadowFlag bool, dataDirFlag, listenFlag string) {
 	cfg, err := config.Load()
 	if err != nil {
 		log.Fatalf("config: %v", err)
 	}
-	if *dataDirFlag != "" {
-		cfg.DataDir = *dataDirFlag
+	if dataDirFlag != "" {
+		cfg.DataDir = dataDirFlag
 	}
-	if *listenFlag != "" {
-		cfg.ListenAddr = *listenFlag
+	if listenFlag != "" {
+		cfg.ListenAddr = listenFlag
 	}
+	// Windows：.env 里的键（如 PROMPT_KEY）需注入进程环境，对齐 Linux systemd 的
+	// EnvironmentFile=/etc/super-agent/.env（prompt.MustLoad 读进程环境）。Unix 为 no-op。
+	if n := config.ApplyEnvFile(cfg.EnvFile); n > 0 {
+		log.Printf("config: %d keys from %s applied to process env", n, cfg.EnvFile)
+	}
+	// L3：外部计划任务接管每日定时（SUPER_AGENT_EXTERNAL_SCHEDULER=1）时，
+	// 进程内 registry-sync / refine / selfevolve / backup 循环全部不启动，避免双跑竞态。
+	externalSched := externalSchedulerEnabled()
 	if err := prompt.MustLoad(); err != nil {
 		log.Fatalf("prompt assets: %v", err)
 	}
-	shadow := cfg.Shadow || *shadowFlag
+	shadow := cfg.Shadow || shadowFlag
 
 	dataDir := cfg.ResolveDataDir()
 	if err := os.MkdirAll(dataDir, 0700); err != nil {
 		log.Fatalf("mkdir data dir %s: %v", dataDir, err)
 	}
+	// 平台日志落盘：Unix 保持原样；Windows 追加写 <dataDir>\logs\super-agent.log。
+	// 返回的 closeLog 在 runDaemon 返回（defer）时恢复 writer 并关闭日志文件。
+	closeLog := setupLogging(dataDir)
+	defer closeLog()
+	// 阶段 10：工作区（Windows 默认 C:\007-Workspace）。建目录 + 切进程 cwd +
+	// 注入原生工具路径围栏 / 执行器默认目录；失败只记日志不 fatal（见 setupWorkspace）。
+	setupWorkspace(cfg, dataDir)
 	// 外部追加层：与 AGENTS.md 同目录（step1/src/prompts-append），默认全空。
 	prompt.SetAppendEnabled(prompt.Enabled(cfg.Mode))
 	prompt.SetAppendDir(resolveAppendDir(dataDir))
 	log.Printf("config ready: data_dir=%s listen=%s shadow=%v env_file=%s", dataDir, cfg.ListenAddr, shadow, cfg.EnvFile)
+	if externalSched {
+		log.Printf("scheduler: external Task Scheduler mode (SUPER_AGENT_EXTERNAL_SCHEDULER=1); in-process daily loops disabled")
+	}
 	if len(cfg.Missing) > 0 {
 		log.Printf("config missing keys (defaults used): %v", cfg.Missing)
 	}
@@ -512,7 +596,19 @@ func main() {
 	}
 
 	ex := &executor.Executor{Ledger: led}
-	log.Printf("executor ready")
+	// 阶段 17：环境自检 + 便携运行时管理（只装到 007 工具目录 <dataDir>/tools）。
+	// 启动时做基础环境兜底（PATH 真缺失用系统默认；Windows USERPROFILE 可从 HOME 回退）。
+	envMgr := toolenv.NewManager(filepath.Join(dataDir, "tools"))
+	if sysenv.EnsureProcessBasics(runtime.GOOS) {
+		log.Printf("env: 基础环境变量缺失，已用系统默认值兜底")
+	}
+	envMgr.Activate()
+	ex.ToolEnv = envMgr
+	// 阶段 21：工具配置箱（Release 备份的 36 个推荐工具检测 + 下载部署，不经过模型）。
+	tbxMgr := toolbox.NewManager(filepath.Join(dataDir, "tools_recommended"))
+	tbxMgr.Activate()
+	log.Printf("toolbox ready: root=%s items=%d", tbxMgr.Root, len(tbxMgr.Items))
+	log.Printf("executor ready (toolenv root=%s)", envMgr.Root)
 
 	wd := watchdog.New(led, dbPath, nil)
 	// 第 22 步：语义索引自动增量重建。精炼成功后由 RefineLoop 经
@@ -634,6 +730,12 @@ func main() {
 		// 跨任务会话（B2：会话归 daemon 管）：state 表 + 历史文件落 data 根。
 		// state 文件不存在或损坏都当空表跑（SessionStore 内部已告警），绝不因此起不来。
 		d.ag.Sessions = agent.NewSessionStore(dataDir)
+		// 会话默认工作目录（旧会话没有 workspace 字段时按它分组展示）。
+		wsDefault := cfg.ResolveWorkspaceDir()
+		if wsDefault == "" {
+			wsDefault = filepath.Join(dataDir, "workspace")
+		}
+		d.ag.Sessions.DefaultWorkspace = wsDefault
 		log.Printf("agent sessions: state=%s", filepath.Join(dataDir, agent.SessionStateFile))
 		log.Printf("agent ready: worker=%s shadow=%v", cfg.WorkerModel, shadow)
 	}
@@ -649,20 +751,70 @@ func main() {
 		gw.SetAccountView(account.New(apiKey, llm.DefaultBaseURL))
 	}
 	gw.SetTaskView(&taskView{led: led, dataDir: dataDir})
-	// 工具注册表自动同步：每天 04:10 补齐 when_to_use（后台，不阻塞主流程）。
-	go func() {
-		for {
-			now := time.Now()
-			next := time.Date(now.Year(), now.Month(), now.Day(), 4, 10, 0, 0, now.Location())
-			if !next.After(now) {
-				next = next.Add(24 * time.Hour)
-			}
-			time.Sleep(time.Until(next))
-			if _, err := registrysync.Run(registrysync.Options{DataDir: dataDir, Missing: true}, lc); err != nil {
-				log.Printf("registry-sync 定时: %v", err)
-			}
+	// 阶段 13：子智能体系统接线（继承 007 全部能力 + 协作群聊）。
+	// 单进程内运行；子执行走独立 goroutine + 子信号量，不占网关 3 车道。
+	if d.ag != nil {
+		rt, serr := newSubRuntime(d, gw, cfg, dataDir)
+		if serr != nil {
+			log.Fatalf("subagent init: %v", serr)
 		}
-	}()
+		d.sub = rt
+		d.ag.ToolHandler = func(ctx context.Context, taskID, toolID string, inputs []string) (string, int, bool) {
+			return rt.mgr.HandleTool(ctx, taskID, toolID, inputs)
+		}
+		d.ag.IsBuiltinTool = subagent.IsToolName
+		d.ag.ToolDocs = subagent.ToolDocs
+		d.ag.DelegationHint = true
+		d.ag.TakeSteer = rt.TakeSteer
+		d.ag.OnToolEvent = func(e agent.AgentToolEvent) {
+			rt.mgr.EmitToolEvent(e.TaskID, e.Iter, e.Kind, e.ToolID, e.Command, e.Status, e.ExitCode, e.Output, e.DurationMs)
+		}
+		gw.SetSubagentView(rt)
+		log.Printf("subagent ready: maxDepth=%d maxActive=%d store=%s", cfg.SubagentMaxDepth, cfg.SubagentMaxActive, filepath.Join(dataDir, "subagents"))
+	}
+	// 阶段 17：环境自检视图 + 自动补装进度 SSE 接线。
+	envRepairView := newEnvView(envMgr, cfg.ResolveWorkspaceDir(), func(ev map[string]any) {
+		gw.PublishEnvEvent(ev)
+	})
+	gw.SetEnvView(envRepairView)
+	gw.SetToolboxView(newToolboxView(tbxMgr, func(ev map[string]any) {
+		gw.PublishToolboxEvent(ev)
+	}))
+	ex.OnEnvEvent = func(taskID string, ev toolenv.Event) {
+		gw.PublishEnvEvent(envEventMap(ev))
+	}
+	envRep := envMgr.Doctor(ctx, toolenv.DoctorOptions{WorkDir: cfg.ResolveWorkspaceDir()})
+	log.Printf("env doctor: %s (ok=%v)", envRep.Summary, envRep.OK)
+	for _, c := range envRep.Checks {
+		if c.Status == "missing" || c.Status == "error" {
+			log.Printf("env doctor: [%s] %s — %s", c.Status, c.Title, c.Detail)
+		}
+	}
+	// 工具注册表自动同步：每天 04:10 补齐 when_to_use（后台，不阻塞主流程）。
+	// 外部计划任务模式（externalSched）下不启动，由 sa007-registry-sync 任务接管。
+	if externalSched {
+		log.Printf("registry-sync loop disabled: external scheduler enabled (task sa007-registry-sync runs `registry-sync --missing`)")
+	} else {
+		go func() {
+			for {
+				now := time.Now()
+				next := time.Date(now.Year(), now.Month(), now.Day(), 4, 10, 0, 0, now.Location())
+				if !next.After(now) {
+					next = next.Add(24 * time.Hour)
+				}
+				timer := time.NewTimer(time.Until(next))
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+				if _, err := registrysync.Run(registrysync.Options{DataDir: dataDir, Missing: true}, lc); err != nil {
+					log.Printf("registry-sync 定时: %v", err)
+				}
+			}
+		}()
+	}
 
 	// 附件上传（工作台 ➕ / 粘贴图片）：落 data/uploads/<YYYYMMDD>/。
 	gw.SetUploadDir(filepath.Join(dataDir, "uploads"))
@@ -680,7 +832,7 @@ func main() {
 	gw.SetInspectView(&inspectView{reg: reg, root: filepath.Dir(dataDir)})
 	envFile := os.Getenv("SUPER_AGENT_ENV_FILE")
 	if envFile == "" {
-		envFile = "/etc/super-agent/.env"
+		envFile = defaultEnvFile()
 	}
 	sv := &settingsView{envPath: envFile}
 	gw.SetSettingsView(sv)
@@ -697,9 +849,13 @@ func main() {
 	// 每日精炼（第 12 步）：影子模式不启动（精炼会真写 Wiki）；
 	// 非影子模式下模型已接线则起常驻循环，每天北京时间 04:00–04:15
 	// 精炼前一天的 L1。模型不可用时循环内每天只记一条日志，不报错。
-	refineCtx, refineCancel := context.WithCancel(context.Background())
+	refineCtx, refineCancel := context.WithCancel(ctx)
 	defer refineCancel()
-	if !shadow && lc != nil {
+	// 注册表热重载：Unix 走 SIGHUP（空操作）；Windows 轮询 registry.json 变化。
+	go startRegistryWatcher(refineCtx, reg, dataDir)
+	if externalSched {
+		log.Printf("refine loop disabled: external scheduler enabled (task sa007-refine runs `refine-run`)")
+	} else if !shadow && lc != nil {
 		go wd.RefineLoop(refineCtx, mem, dataDir, lc.RefineL1)
 		log.Printf("refine loop started: daily 04:00 Beijing, model=%s", cfg.WorkerModel)
 	} else if !shadow {
@@ -716,7 +872,11 @@ func main() {
 		reviewFn = lc.ReviewSelfEvolve
 	}
 	seLoop := selfevolve.New(led, reg, mem, dataDir, d.session, reviewFn, shadow)
-	go seLoop.Run(refineCtx)
+	if externalSched {
+		// 外部计划任务（sa007-selfevolve → `selfevolve-run`）接管，不在进程内起循环。
+	} else {
+		go seLoop.Run(refineCtx)
+	}
 
 	// 第 23 步锻造：非影子模式且有模型时接线进 04:30 自查循环
 	// （处理缺口队列 + 试用期检查，周日复查上游）；影子模式不跑
@@ -725,7 +885,11 @@ func main() {
 		seLoop.Forge = newForgePipeline(dataDir, reg, led, ex, lc, d.session, cfg.ForgeDailyBudgetMilli)
 		log.Printf("forge ready: daily budget %d milli, max 3 gaps/day", cfg.ForgeDailyBudgetMilli)
 	}
-	log.Printf("self-evolve loop started: daily 04:30 Beijing, rebuild Sunday 04:30")
+	if externalSched {
+		log.Printf("self-evolve loop disabled: external scheduler enabled (task sa007-selfevolve runs `selfevolve-run`)")
+	} else {
+		log.Printf("self-evolve loop started: daily 04:30 Beijing, rebuild Sunday 04:30")
+	}
 
 	// 记忆自动备份（第 15 步）：仅非影子模式且 BACKUP_ENABLED=1 时接线，
 	// 默认关闭。备份在 RefineLoop 精炼成功后触发，失败只记账+告警，
@@ -751,7 +915,10 @@ func main() {
 
 	// 每日账本备份（第 14 步 B-07）：影子模式不启动；
 	// 非影子模式下每天北京时间 03:30 热备 ledger.db，留 7 天。
-	if !shadow {
+	// 外部计划任务模式（externalSched）下不启动，由 sa007-backup 任务接管。
+	if externalSched {
+		log.Printf("backup loop disabled: external scheduler enabled (task sa007-backup runs `ledger-backup`)")
+	} else if !shadow {
 		go wd.BackupLoop(refineCtx, dataDir)
 		log.Printf("backup loop started: daily 03:30 Beijing")
 	}
@@ -765,26 +932,45 @@ func main() {
 	log.Printf("gateway ready: listening %s (POST /wake), session=%s", cfg.ListenAddr, d.session)
 	log.Printf("007-super-agent %s starting... (native direct mode, no sandbox) shadow=%v", Version, shadow)
 
+	// 等待停止：Windows 服务模式下由 SCM Stop/Shutdown 取消 ctx；
+	// 交互式 / Unix 下由平台信号（Ctrl+C、SIGINT/SIGTERM，SIGHUP 为注册表重载）触发。
 	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	signal.Notify(stop, platformSignals()...)
+	defer signal.Stop(stop)
+waitStop:
 	for {
-		sig := <-stop
-		if sig == syscall.SIGHUP {
-			// 35 号：SIGHUP 重载注册表，不重启进程；同一 *Registry
-			// 指针不动，daemon 各组件的引用不用改。Reload 内部校验
-			// 失败时原表不动并记日志，这里只补一行收到信号的日志。
-			log.Printf("received SIGHUP, reloading registry...")
-			if err := reg.Reload(); err != nil {
-				log.Printf("registry reload failed: %v", err)
+		select {
+		case <-ctx.Done():
+			log.Printf("stop requested (service control / context canceled)")
+			break waitStop
+		case sig := <-stop:
+			if isReloadSignal(sig) {
+				// 35 号：SIGHUP 重载注册表，不重启进程；同一 *Registry
+				// 指针不动，daemon 各组件的引用不用改。Reload 内部校验
+				// 失败时原表不动并记日志，这里只补一行收到信号的日志。
+				// （Windows 没有 SIGHUP：isReloadSignal 恒 false，重载走 startRegistryWatcher。）
+				log.Printf("received SIGHUP, reloading registry...")
+				if err := reg.Reload(); err != nil {
+					log.Printf("registry reload failed: %v", err)
+				}
+				continue
 			}
-			continue
+			break waitStop
 		}
-		break
 	}
 	log.Printf("shutting down...")
+	// 先优雅关停 HTTP（等在途请求最多 5 秒），再兜底 Close，再停网关 worker。
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_ = srv.Shutdown(shutCtx)
+	shutCancel()
 	_ = srv.Close()
 	gw.Stop()
+	if d.sub != nil {
+		d.sub.mgr.Close()
+	}
 	log.Printf("stopped")
+	// 其余收尾由 defer 完成：refineCancel()（停后台循环/注册表轮询）→
+	// sem.Close() → ledger.Close() → closeLog()（关闭日志文件）。
 }
 
 // newForgePipeline 建锻造流水线（守护进程与 forge-run 子命令共用）：

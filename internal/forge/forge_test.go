@@ -74,6 +74,15 @@ func stubLastLines(s string, n int) string {
 	return strings.Join(lines[len(lines)-n:], "\n")
 }
 
+// requirePromptKey：内置提示词资产用 PROMPT_KEY 解密，缺 key 时解出来是空串，
+// stubModel 认不出角色词。无 key 显式跳过；有 key 时照常跑全部断言。
+func requirePromptKey(t *testing.T) {
+	t.Helper()
+	if os.Getenv("PROMPT_KEY") == "" {
+		t.Skip("PROMPT_KEY 未设置，跳过依赖内置提示词的断言")
+	}
+}
+
 // stubModel 按冻结提示词里的角色词返回固定 JSON。
 func stubModel(t *testing.T) ModelCall {
 	return func(ctx context.Context, taskID, frozen, tail string) (string, error) {
@@ -164,6 +173,9 @@ func newTestFixture(t *testing.T) (dataDir string, led *ledger.Ledger, reg *regi
 	if err != nil {
 		t.Fatalf("ledger.Open: %v", err)
 	}
+	// 关闭账本要早于 TempDir 清理：Windows 不允许删除仍被打开的文件。
+	// t.Cleanup 是 LIFO，这里注册的 Close 会先于 t.TempDir() 注册的 RemoveAll 执行。
+	t.Cleanup(func() { _ = ledger.Close(led) })
 	// 最小注册表：1 条 + 它的 L3 文件。
 	regJSON := `{"version":"test","generated":"2026-11-19","total":1,
 "entries":[{"tool_id":"ping-test","category":"ops","subcategory":"ops","call_type":"cli","entry_point":"/bin/true","output_contract":"exit code","source_file":"test","one_liner":"A test tool for ping checks that does nothing useful"}],
@@ -299,6 +311,7 @@ func TestTriageHardRuleOverride(t *testing.T) {
 // 会误命中 lightpanda（markdown+HTML）与 cap-fetch-bili；
 // 改模型判定后，这两个缺口都必须判未命中。
 func TestLocalCheckNoFalseHit(t *testing.T) {
+	requirePromptKey(t)
 	p, _, _, reg := newTestPipeline(t, emptySearchMock())
 	for _, e := range []registry.Entry{
 		{ToolID: "cap-fetch-lightpanda", Category: "fetch", Subcategory: "browser", CallType: "cli", EntryPoint: "/bin/true", OutputContract: "x", SourceFile: "test", OneLiner: "Headless JS engine that runs JavaScript and dumps the page as markdown or html"},
@@ -427,6 +440,7 @@ func TestPublicEntriesExcludesPrivateCLI(t *testing.T) {
 // ---- 端到端 ----
 
 func TestProcessGapSelfBuild(t *testing.T) {
+	requirePromptKey(t)
 	p, store, led, reg := newTestPipeline(t, emptySearchMock())
 	gap := writeTestGap(t, store, "convert foo files to bar format", "no_tool")
 	if err := p.ProcessGap(context.Background(), gap); err != nil {
@@ -503,6 +517,7 @@ func TestProcessGapSelfBuild(t *testing.T) {
 }
 
 func TestProcessGapLayer0(t *testing.T) {
+	requirePromptKey(t)
 	mt := &forgeMockTransport{handler: func(req *http.Request) (*http.Response, error) {
 		t.Fatalf("第零层命中时不应有任何外部搜索，收到 %s", req.URL)
 		return nil, fmt.Errorf("unexpected")
@@ -625,6 +640,7 @@ func TestParseBlueprintArrayFields(t *testing.T) {
 }
 
 func TestRunTestsMatchesEarlyStdout(t *testing.T) {
+	requirePromptKey(t)
 	// 2026-11-19 缺口 1 教训：runTests 用 StdoutTail（末尾 20 行）匹配
 	// expect_contains，脚本输出 pretty-JSON 时 `"item_count": 5` 在第 4 行，
 	// 断言在正确输出上必然失败，修理工两轮修不好。匹配须用完整输出。
@@ -658,6 +674,7 @@ func TestRunTestsMatchesEarlyStdout(t *testing.T) {
 // TestRetrieveOnly 是 --retrieval-only 的单测：只跑检索与第零层，
 // 不分流、不画蓝图、不注册；注册表条数与缺口状态都不动。
 func TestRetrieveOnly(t *testing.T) {
+	requirePromptKey(t)
 	p, _, _, reg := newTestPipeline(t, emptySearchMock())
 	gap := Gap{GapID: "gap-2026-11-19-001", TaskID: "t1", TaskText: "convert foo files to bar format", Trigger: "no_tool", CreatedTS: "2026-11-19T00:00:00Z", Status: "pending"}
 	if _, _, err := p.Store.WriteGap(gap); err != nil {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -40,13 +41,14 @@ func TestNormalizeRoute(t *testing.T) {
 // TestCapabilityHint 是指名能力外壳：三个需要判断的前缀要带
 // 能力文件路径 + 三号旧路径的替换硬约束；其它前缀不命中。
 func TestCapabilityHint(t *testing.T) {
-	got, ok := capabilityHint("/seo https://example.com")
+	root := t.TempDir()
+	got, ok := capabilityHint("/seo https://example.com", root)
 	if !ok {
 		t.Fatal("/seo 应命中指名能力")
 	}
 	for _, want := range []string{
-		"tools/capabilities/03-SEO与内容/S-seo-gateway.md",
-		"tools/capabilities/03-SEO与内容/G-geo-seo-aeo.md",
+		filepath.Join(root, "tools", "capabilities", "03-SEO与内容", "S-seo-gateway.md"),
+		filepath.Join(root, "tools", "capabilities", "03-SEO与内容", "G-geo-seo-aeo.md"),
 		"任务：https://example.com",
 		"能力 md 里的路径已按本机校准",
 		"curl --compressed",
@@ -68,7 +70,7 @@ func TestCapabilityHint(t *testing.T) {
 		{"/seo-x something", false},
 		{"seo 体检", false},
 	} {
-		if _, ok := capabilityHint(c.in); ok != c.wantOK {
+		if _, ok := capabilityHint(c.in, root); ok != c.wantOK {
 			t.Errorf("capabilityHint(%q) ok=%v，want %v", c.in, ok, c.wantOK)
 		}
 	}

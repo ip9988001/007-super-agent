@@ -343,6 +343,9 @@ func TestTriageCallZonesAndTask(t *testing.T) {
 // TestSummarizeCarryover：提示词放 A 区（冻结）、素材放 C 区；
 // 空素材不调模型、空回复算错、摘要硬顶 6000 字。
 func TestSummarizeCarryover(t *testing.T) {
+	if os.Getenv("PROMPT_KEY") == "" {
+		t.Skip("PROMPT_KEY 未设置，跳过依赖内置提示词的断言")
+	}
 	var gotMsgs []Message
 	var gotModel string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

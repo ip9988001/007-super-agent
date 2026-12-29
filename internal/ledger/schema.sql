@@ -41,7 +41,8 @@ CREATE TABLE IF NOT EXISTS execution_ledger (
     stdout_tail         TEXT    NOT NULL DEFAULT '',  -- 标准输出末尾 20 行
     err_head            TEXT    NOT NULL DEFAULT '',  -- 错误头 600 字（按字符截断）
     duration_ms         INTEGER NOT NULL DEFAULT 0,
-    status              TEXT    NOT NULL  -- success / failure
+    status              TEXT    NOT NULL,  -- success / failure
+    parent_task_id      TEXT    NOT NULL DEFAULT ''  -- 子智能体任务行携带的父任务号（空=主任务）
 );
 
 CREATE TABLE IF NOT EXISTS expense_ledger (
@@ -54,7 +55,8 @@ CREATE TABLE IF NOT EXISTS expense_ledger (
     cache_hit_tokens    INTEGER NOT NULL DEFAULT 0,
     cache_miss_tokens   INTEGER NOT NULL DEFAULT 0,
     completion_tokens   INTEGER NOT NULL DEFAULT 0,
-    cost_cny_milli      INTEGER NOT NULL DEFAULT 0  -- 费用，单位 0.001 元
+    cost_cny_milli      INTEGER NOT NULL DEFAULT 0,  -- 费用，单位 0.001 元
+    parent_task_id      TEXT    NOT NULL DEFAULT ''  -- 子智能体任务行携带的父任务号（空=主任务）
 );
 
 CREATE TABLE IF NOT EXISTS queue_watermarks (

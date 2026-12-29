@@ -334,7 +334,7 @@ func TestNeedsProbeAndMarkVerified(t *testing.T) {
 // TestProbeEntry 是探针本身的口径：首词在 PATH 或文件存在即通过，
 // 否则失败；空 entry_point 失败。
 func TestProbeEntry(t *testing.T) {
-	if err := ProbeEntry(Entry{EntryPoint: "echo hi"}); err != nil {
+	if err := ProbeEntry(Entry{EntryPoint: probeEchoEntryPoint()}); err != nil {
 		t.Fatalf("ProbeEntry(echo): %v", err)
 	}
 	if err := ProbeEntry(Entry{EntryPoint: "no-such-cmd-xyz-123"}); err == nil {
@@ -363,18 +363,18 @@ func TestProbeEntryByCallType(t *testing.T) {
 	}
 	// service：文件在就通过，不在就失败（不查 PATH）。
 	tmp := t.TempDir()
-	script := filepath.Join(tmp, "x.sh")
+	script := filepath.Join(tmp, probeExecFileName("x"))
 	if err := os.WriteFile(script, []byte("#!/bin/sh\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := ProbeEntry(Entry{CallType: "service", EntryPoint: script}); err != nil {
 		t.Fatalf("ProbeEntry(service, existing file): %v", err)
 	}
-	if err := ProbeEntry(Entry{CallType: "service", EntryPoint: filepath.Join(tmp, "nope.sh")}); err == nil {
+	if err := ProbeEntry(Entry{CallType: "service", EntryPoint: filepath.Join(tmp, probeExecFileName("nope"))}); err == nil {
 		t.Fatal("ProbeEntry(service, missing file) should fail")
 	}
 	// service：文件在但不可执行也要失败（执行器直接 exec，没 +x 跑不起来）。
-	noexec := filepath.Join(tmp, "noexec.sh")
+	noexec := filepath.Join(tmp, probeNonExecFileName("noexec"))
 	if err := os.WriteFile(noexec, []byte("#!/bin/sh\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -382,16 +382,22 @@ func TestProbeEntryByCallType(t *testing.T) {
 		t.Fatal("ProbeEntry(service, non-executable file) should fail")
 	}
 	// service 的 entry_point 是命令名也不查 PATH：只当文件查。
-	if err := ProbeEntry(Entry{CallType: "service", EntryPoint: "echo"}); err == nil {
+	if err := ProbeEntry(Entry{CallType: "service", EntryPoint: probeEchoCmd()}); err == nil {
 		t.Fatal("ProbeEntry(service, bare command) should fail (file lookup only)")
 	}
-	// cli 的 python3 -c：真实 import 检查。
-	if err := ProbeEntry(Entry{CallType: "cli", EntryPoint: "python3 -c import json"}); err != nil {
-		t.Fatalf("ProbeEntry(python3 -c import json): %v", err)
-	}
-	if err := ProbeEntry(Entry{CallType: "cli", EntryPoint: "python3 -c import no_such_mod_xyz_123"}); err == nil {
-		t.Fatal("ProbeEntry(python3 -c import missing) should fail")
-	}
+	// cli 的 python3 -c：真实 import 检查（机器上没有可用的 python3 时跳过，
+	// 例如 Windows 上只有 Microsoft Store 的 python3.exe 占位 stub——L2 工具链事项）。
+	t.Run("python3-import", func(t *testing.T) {
+		if python3ProbeCommand() == "" {
+			t.Skip("python3 不可用，跳过 python3 -c 导入探针断言")
+		}
+		if err := ProbeEntry(Entry{CallType: "cli", EntryPoint: "python3 -c import json"}); err != nil {
+			t.Fatalf("ProbeEntry(python3 -c import json): %v", err)
+		}
+		if err := ProbeEntry(Entry{CallType: "cli", EntryPoint: "python3 -c import no_such_mod_xyz_123"}); err == nil {
+			t.Fatal("ProbeEntry(python3 -c import missing) should fail")
+		}
+	})
 }
 
 // TestL2OpsSingleFile 是 v1.7 重新分类后的 ops：34 条拆走 18 条
@@ -578,9 +584,9 @@ func writeMiniRegistry(t *testing.T, ents []miniEntry) string {
 // ProbeAll 只检可用可执行条目，返回已检/通过/失败数。
 func TestProbeRecordsFailureAndProbeAll(t *testing.T) {
 	dir := writeMiniRegistry(t, []miniEntry{
-		{id: "cap-test-good", ep: "echo", ct: "cli", avail: true},
+		{id: "cap-test-good", ep: probeEchoCmd(), ct: "cli", avail: true},
 		{id: "cap-test-bad", ep: "no-such-cmd-xyz-123", ct: "cli", avail: true},
-		{id: "cap-test-off", ep: "echo", ct: "cli", avail: false},
+		{id: "cap-test-off", ep: probeEchoCmd(), ct: "cli", avail: false},
 	})
 	rg, err := Load(dir)
 	if err != nil {
@@ -619,7 +625,7 @@ func TestProbeRecordsFailureAndProbeAll(t *testing.T) {
 		t.Fatalf("ProbeAll = %d/%d/%d, want 2/1/1", checked, ok, failed)
 	}
 	// 入口修好后重探通过，失败记录清掉。
-	if err := rg.ApplyEntryPointFix("cap-test-bad", "echo"); err != nil {
+	if err := rg.ApplyEntryPointFix("cap-test-bad", probeEchoCmd()); err != nil {
 		t.Fatalf("ApplyEntryPointFix(bad -> echo): %v", err)
 	}
 	if err := rg.Probe("cap-test-bad"); err != nil {
@@ -760,7 +766,7 @@ func setAvailable(f *registryFile, toolID string, avail bool) {
 // 拒绝、原表不动。
 func TestReloadValidAndInvalid(t *testing.T) {
 	dir := writeMiniRegistry(t, []miniEntry{
-		{id: "cap-test-good", ep: "echo", ct: "cli", avail: true},
+		{id: "cap-test-good", ep: probeEchoCmd(), ct: "cli", avail: true},
 		{id: "cap-test-bad", ep: "no-such-cmd-xyz-123", ct: "cli", avail: true},
 	})
 	rg, err := Load(dir)
@@ -821,7 +827,7 @@ func TestReloadValidAndInvalid(t *testing.T) {
 // 而 version 等数据表正常换成新文件的值。
 func TestReloadKeepsRuntimeOverrides(t *testing.T) {
 	dir := writeMiniRegistry(t, []miniEntry{
-		{id: "cap-test-good", ep: "echo", ct: "cli", avail: true},
+		{id: "cap-test-good", ep: probeEchoCmd(), ct: "cli", avail: true},
 		{id: "cap-test-bad", ep: "no-such-cmd-xyz-123", ct: "cli", avail: true},
 	})
 	rg, err := Load(dir)
@@ -833,7 +839,7 @@ func TestReloadKeepsRuntimeOverrides(t *testing.T) {
 		t.Fatal("Probe(bad): want error, got nil")
 	}
 	rg.MarkVerified("cap-test-good")
-	if err := rg.ApplyEntryPointFix("cap-test-good", "echo"); err != nil {
+	if err := rg.ApplyEntryPointFix("cap-test-good", probeEchoCmd()); err != nil {
 		t.Fatalf("ApplyEntryPointFix: %v", err)
 	}
 	// 有效重载：改 version + 一条 available。
@@ -858,8 +864,8 @@ func TestReloadKeepsRuntimeOverrides(t *testing.T) {
 	if rg.NeedsProbe("cap-test-good") {
 		t.Fatal("after Reload, verifiedOverride lost for cap-test-good")
 	}
-	if ov := rg.EntryPointOverrides(); ov["cap-test-good"] != "echo" {
-		t.Fatalf("after Reload, entryPointOverride = %v, want cap-test-good=echo", ov)
+	if ov := rg.EntryPointOverrides(); ov["cap-test-good"] != probeEchoCmd() {
+		t.Fatalf("after Reload, entryPointOverride = %v, want cap-test-good=%s", ov, probeEchoCmd())
 	}
 }
 
@@ -868,7 +874,7 @@ func TestReloadKeepsRuntimeOverrides(t *testing.T) {
 // 执行首轮才炸——探针要当场拦下。
 func TestProbeEntryCLINeedsExecutable(t *testing.T) {
 	tmp := t.TempDir()
-	exe := filepath.Join(tmp, "ok.sh")
+	exe := filepath.Join(tmp, probeExecFileName("ok"))
 	if err := os.WriteFile(exe, []byte("#!/bin/sh\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -879,7 +885,7 @@ func TestProbeEntryCLINeedsExecutable(t *testing.T) {
 		t.Fatalf("ProbeEntry(cli, executable 带参数): %v", err)
 	}
 
-	noexec := filepath.Join(tmp, "noexec.sh")
+	noexec := filepath.Join(tmp, probeNonExecFileName("noexec"))
 	if err := os.WriteFile(noexec, []byte("#!/bin/sh\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}

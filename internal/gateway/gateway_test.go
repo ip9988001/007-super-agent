@@ -135,9 +135,18 @@ func TestMergeAndSerial(t *testing.T) {
 	if err != nil || len(ents) != 2 {
 		t.Fatalf("receipt files = %d, err = %v", len(ents), err)
 	}
-	w := gw.Watermark()
-	if w.Seen != 3 || w.Acked != 2 || w.UnackedAlert {
-		t.Fatalf("watermark = %+v, want seen=3 acked=2 alert=false", w)
+	// handler 返回后网关还要在 finish() 里标 inbox DONE 并更新水位；rec.list() 先于
+	// finish 可见，Windows 调度间隙下直接断言会偶发读到位点 acked=1。轮询等水位追平。
+	wDeadline := time.Now().Add(5 * time.Second)
+	for {
+		w := gw.Watermark()
+		if w.Seen == 3 && w.Acked == 2 && !w.UnackedAlert {
+			break
+		}
+		if time.Now().After(wDeadline) {
+			t.Fatalf("watermark = %+v, want seen=3 acked=2 alert=false", w)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }
 
@@ -551,6 +560,11 @@ func TestSweepStale(t *testing.T) {
 	gw := New(cfg, l, handler)
 	gw.Start()
 	defer gw.Stop()
+	var releaseOnce sync.Once
+	releaseHandler := func() { releaseOnce.Do(func() { close(release) }) }
+	// defer 是 LIFO：这里后注册 → 先于 gw.Stop() 执行。断言失败提前返回时也要放开 handler，
+	// 否则 inflight.Wait() 会一直卡到包级 10 分钟超时（CI 上出现过）。
+	defer releaseHandler()
 	srv := httptest.NewServer(gw)
 	defer srv.Close()
 
@@ -559,7 +573,7 @@ func TestSweepStale(t *testing.T) {
 	}
 	select {
 	case <-started:
-	case <-time.After(5 * time.Second):
+	case <-time.After(20 * time.Second):
 		t.Fatal("handler never started")
 	}
 	// 把 RUNNING 行的 updated_ts 拨到 3 小时前，模拟超期。
@@ -572,7 +586,7 @@ func TestSweepStale(t *testing.T) {
 	}
 	gw.sweepStale()
 	// 重排后行回到 PENDING 且 retry_count=1，副本立即被取走执行（第二次调用）。
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	for {
 		mu.Lock()
 		n := calls
@@ -590,7 +604,7 @@ func TestSweepStale(t *testing.T) {
 		t.Fatalf("pending rows after requeue = %+v, err = %v, want none", pending, err)
 	}
 	// 收尾（DONE 标记）在 handler 返回后才跑，等它落袋再断言（防竞态）。
-	deadline = time.Now().Add(5 * time.Second)
+	deadline = time.Now().Add(20 * time.Second)
 	var done []ledger.InboxRow
 	for {
 		var err error
@@ -628,7 +642,7 @@ func TestSweepStale(t *testing.T) {
 	if requeues != 1 {
 		t.Fatalf("requeue ledger rows = %d, want 1 (rows=%+v)", requeues, rows)
 	}
-	close(release)
+	releaseHandler()
 }
 
 // backdateInboxRow 用独立连接把某行的 updated_ts 拨早 d（测试用）。
@@ -787,12 +801,42 @@ func waitInboxStatus(t *testing.T, l *ledger.Ledger, status, taskID string) {
 	}
 }
 
+// waitFile 轮询等文件落盘（最多 5 秒）并返回内容。finish 先标 inbox 终态、
+// 再写失败回执/plan_state，等 inbox 的测试要防两步之间的调度间隙（Windows 上更明显）。
+func waitFile(t *testing.T, path, what string) []byte {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		b, err := os.ReadFile(path)
+		if err == nil {
+			return b
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s：%v", what, err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 // readPlanState 读 data/sessions/<task_id>/plan_state.json 的 status 字段。
+// finish 先标 inbox 行（MarkInboxDone/FAILED）再写 plan_state，调用方
+// 等到 inbox 终态时 plan_state 可能还差一次落盘；这里与 waitInboxStatus
+// 同口径轮询等文件出现，防止 Windows 上的调度间隙把正常收尾误判成缺文件。
 func readPlanState(t *testing.T, dir, taskID string) string {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join(dir, "sessions", taskID, "plan_state.json"))
-	if err != nil {
-		t.Fatalf("plan_state.json 应存在：%v", err)
+	path := filepath.Join(dir, "sessions", taskID, "plan_state.json")
+	deadline := time.Now().Add(5 * time.Second)
+	var b []byte
+	for {
+		var err error
+		b, err = os.ReadFile(path)
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("plan_state.json 应存在：%v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	var m map[string]string
 	if err := json.Unmarshal(b, &m); err != nil {
@@ -857,10 +901,7 @@ func TestFinishPanickedWritesFailureReply(t *testing.T) {
 		t.Fatalf("post panic1: got %d", code)
 	}
 	waitInboxStatus(t, l, ledger.InboxFailed, "panic1")
-	b, err := os.ReadFile(filepath.Join(dir, "artifacts", "panic1", "reply.md"))
-	if err != nil {
-		t.Fatalf("panic 失败回执应落盘：%v", err)
-	}
+	b := waitFile(t, filepath.Join(dir, "artifacts", "panic1", "reply.md"), "panic 失败回执应落盘")
 	for _, want := range []string{"测试 panic", "请重发一次"} {
 		if !strings.Contains(string(b), want) {
 			t.Fatalf("失败回执应含 %q，实为 %q", want, string(b))
@@ -1061,9 +1102,19 @@ func TestMergeKeepsAppendedText(t *testing.T) {
 	if !strings.Contains(text, "[60 秒内追加的消息]") {
 		t.Fatalf("handler text = %q, want append header", text)
 	}
-	ents, err := os.ReadDir(filepath.Join(dir, "receipts"))
-	if err != nil || len(ents) != 1 {
-		t.Fatalf("receipt files = %d, err = %v", len(ents), err)
+	// 回执文件在 handler 返回后的 finish() 里异步落盘：轮询等待（CI 满载时
+	// handler 刚被调用就立刻 ReadDir 可能还没写完，曾导致 windows-latest 偶发失败）。
+	var ents []os.DirEntry
+	rdeadline := time.Now().Add(5 * time.Second)
+	for {
+		ents, err = os.ReadDir(filepath.Join(dir, "receipts"))
+		if err == nil && len(ents) == 1 {
+			break
+		}
+		if time.Now().After(rdeadline) {
+			t.Fatalf("receipt files = %d, err = %v", len(ents), err)
+		}
+		time.Sleep(30 * time.Millisecond)
 	}
 	if !strings.Contains(ents[0].Name(), "-t1-") {
 		t.Fatalf("receipt name = %q, want task_id t1 in name", ents[0].Name())
@@ -1213,18 +1264,26 @@ func TestPutBackMergesOldText(t *testing.T) {
 	}
 }
 
-// TestTaskIDTooLongRejected 是 050 号：wake 入口对超长 task_id（>200 字符）
-// 直接回 400，不建目录、不进账本；200 字符整正常通过。
+// TestTaskIDTooLongRejected 是 050 号：wake 入口对超长 task_id 直接回 400，
+// 不建目录、不进账本；上限整字符正常通过。
+// 上限走平台 helper：Unix 200 字符（050 号口径）；Windows 120 字符（文件名组件限制）。
 func TestTaskIDTooLongRejected(t *testing.T) {
 	gw, _, dir := newTestGateway(t, 2*time.Second, 5*time.Second, 100)
 	srv := httptest.NewServer(gw)
 	defer srv.Close()
+	maxLen := taskIDHardLimitForTest()
 	long282 := strings.Repeat("x", 282)
 	if code, _ := postEnvelope(t, srv, long282, "hi"); code != http.StatusBadRequest {
 		t.Fatalf("282-char task_id: got %d, want 400", code)
 	}
-	if code, _ := postEnvelope(t, srv, strings.Repeat("x", 201), "hi"); code != http.StatusBadRequest {
-		t.Fatalf("201-char task_id: got %d, want 400", code)
+	if code, _ := postEnvelope(t, srv, strings.Repeat("x", maxLen+1), "hi"); code != http.StatusBadRequest {
+		t.Fatalf("%d-char task_id: got %d, want 400", maxLen+1, code)
+	}
+	if maxLen < 200 {
+		// Windows 上限更严：200 字符（原口径下合法）在 Windows 也要 400。
+		if code, _ := postEnvelope(t, srv, strings.Repeat("x", 200), "hi"); code != http.StatusBadRequest {
+			t.Fatalf("200-char task_id: got %d, want 400", code)
+		}
 	}
 	// 超长 id 不进账本、不建目录。
 	db, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "ledger.db"))
@@ -1236,15 +1295,15 @@ func TestTaskIDTooLongRejected(t *testing.T) {
 	if err := db.QueryRow(`SELECT COUNT(*) FROM inbox_queue WHERE task_id = ?`, long282).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("long task rows = %d, err = %v, want 0", n, err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "sessions", long282)); !os.IsNotExist(err) {
-		t.Fatalf("sessions dir for long task_id exists, want none (err=%v)", err)
+	if fi, err := os.Stat(filepath.Join(dir, "sessions", long282)); err == nil {
+		t.Fatalf("sessions dir for long task_id exists: %v", fi)
 	}
-	// 200 字符整：正常通过并最终 DONE。
-	task200 := strings.Repeat("y", 200)
-	if code, r := postEnvelope(t, srv, task200, "hi"); code != 200 || r.Merged {
-		t.Fatalf("200-char task_id: code=%d merged=%v, want 200/new", code, r.Merged)
+	// 上限整字符：正常通过并最终 DONE。
+	taskOK := strings.Repeat("y", maxLen)
+	if code, r := postEnvelope(t, srv, taskOK, "hi"); code != 200 || r.Merged {
+		t.Fatalf("%d-char task_id: code=%d merged=%v, want 200/new", maxLen, code, r.Merged)
 	}
-	waitInboxStatus(t, gw.led, ledger.InboxDone, task200)
+	waitInboxStatus(t, gw.led, ledger.InboxDone, taskOK)
 }
 
 // TestPutBackSpinResendCreatesNewRow 是 G2-14 号 a 的真实路径：X1+X2 合并停放，

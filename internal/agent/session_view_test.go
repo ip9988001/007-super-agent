@@ -1,6 +1,8 @@
 package agent
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -53,6 +55,43 @@ func TestSessionDetail(t *testing.T) {
 	}
 	if s.SessionDetail("nope", 5) != nil {
 		t.Fatal("不存在的 key 应返回 nil")
+	}
+}
+
+// TestSessionDetailLegacyReplyFromArtifact（阶段 23）：旧会话落库被截到 2000 字，
+// 但 artifacts/<taskID>/reply.md 保留全文时，SessionDetail 直接展示全文；
+// 存盘历史本身不被改写，模型上下文仍按 2000 字截断。
+func TestSessionDetailLegacyReplyFromArtifact(t *testing.T) {
+	dir := t.TempDir()
+	s := NewSessionStore(dir)
+	key := "k-legacy"
+	id := s.Ensure(key)
+	stored := strings.Repeat("旧", 2000)
+	if err := s.RecordRound(key, SessionRound{TaskID: "old-task", TaskText: "旧任务", Reply: stored, Status: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	full := strings.Repeat("新", 3000) + "\n| 53 | Pinealon | 10mg*10vials | 430 |"
+	artDir := filepath.Join(dir, "artifacts", "old-task")
+	if err := os.MkdirAll(artDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(artDir, "reply.md"), []byte(full), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d, ok := s.SessionDetail(key, 5).(SessionDetailView)
+	if !ok || len(d.Rounds) != 1 {
+		t.Fatalf("SessionDetail 类型/条数不对：%T", s.SessionDetail(key, 5))
+	}
+	if d.Rounds[0].Reply != strings.TrimSpace(full) {
+		t.Fatalf("旧会话应展示 reply.md 全文，得到长度 %d（期望 %d）", len([]rune(d.Rounds[0].Reply)), len([]rune(strings.TrimSpace(full))))
+	}
+	// 存盘历史不被改写；模型上下文仍按 2000 字截断。
+	rounds := s.Rounds(id, 5)
+	if len([]rune(rounds[0].Reply)) != 2000 {
+		t.Fatalf("旧历史存盘不应被改写，得到 %d 字", len([]rune(rounds[0].Reply)))
+	}
+	if ctx := FormatRounds(rounds); strings.Contains(ctx, "Pinealon") {
+		t.Fatal("模型上下文应只保留前 2000 字，不应包含全文尾部")
 	}
 }
 

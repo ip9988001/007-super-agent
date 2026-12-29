@@ -127,31 +127,15 @@ func scanTools(reg *registry.Registry) []Candidate {
 	known := map[string]bool{}
 	for _, e := range reg.AllEntries() {
 		known[e.ToolID] = true
-		known[strings.ToLower(filepath.Base(e.EntryPoint))] = true
+		known[scanNameKey(filepath.Base(e.EntryPoint))] = true
 		for _, p := range strings.Fields(e.EntryPoint) {
-			known[strings.ToLower(filepath.Base(p))] = true
+			known[scanNameKey(filepath.Base(p))] = true
 		}
 	}
-	// 只扫"装工具"的目录：/usr/bin、/bin、/sbin 是系统自带命令区，
-	// 候选几百个且基本都是 coreutils/系统工具，跳过能大幅降噪。
-	dirs := []string{"/usr/local/bin", "/root/.local/bin"}
-	// /opt 只扫一层 bin 目录（camoufox/ghidra 这类），不递归整个 /opt。
-	if sub, err := os.ReadDir("/opt"); err == nil {
-		for _, d := range sub {
-			if d.IsDir() {
-				dirs = append(dirs, filepath.Join("/opt", d.Name(), "bin"))
-			}
-		}
-	}
-	// pipx / npm 全局 bin（用户装的 CLI 常落在这）。
-	if sub, err := os.ReadDir("/root/.local/pipx/venvs"); err == nil {
-		for _, d := range sub {
-			if d.IsDir() {
-				dirs = append(dirs, filepath.Join("/root/.local/pipx/venvs", d.Name(), "bin"))
-			}
-		}
-	}
-	dirs = append(dirs, "/usr/local/lib/node_modules/.bin", "/root/.npm-global/bin")
+	// 平台差异：Unix 扫 /usr/local/bin、/root/.local/bin、/opt/*/bin 等；
+	// Windows 扫 %LOCALAPPDATA%\Programs、WinGet Links、scoop shims、C:\tools 等
+	// （见 scan_platform_unix.go / scan_platform_windows.go）。
+	dirs := platformScanDirs()
 	// coreutils/基础命令黑名单：不是"能力型工具"，扫到也不注册。
 	skip := map[string]bool{"[": true, "test": true, "true": true, "false": true, "echo": true,
 		"printf": true, "date": true, "ls": true, "cat": true, "cp": true, "mv": true, "rm": true,
@@ -161,7 +145,7 @@ func scanTools(reg *registry.Registry) []Candidate {
 	seen := map[string]bool{}
 	var paths []string
 	for _, d := range dirs {
-		if !strings.HasPrefix(d, "/") {
+		if d == "" || !filepath.IsAbs(d) {
 			continue
 		}
 		entries, err := os.ReadDir(d)
@@ -172,13 +156,13 @@ func scanTools(reg *registry.Registry) []Candidate {
 			if ent.IsDir() {
 				continue
 			}
-			name := strings.ToLower(ent.Name())
+			name := scanNameKey(ent.Name())
 			if known[name] || seen[name] || skip[name] {
 				continue
 			}
 			full := filepath.Join(d, ent.Name())
 			fi, err := os.Stat(full)
-			if err != nil || fi.Mode()&0o111 == 0 {
+			if err != nil || !scanIsExecutable(fi, full) {
 				continue
 			}
 			seen[name] = true

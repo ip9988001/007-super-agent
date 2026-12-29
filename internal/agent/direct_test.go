@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -106,6 +107,11 @@ func TestDirectReplyBudget(t *testing.T) {
 // 只跑 --version 与本地文件的搜索，不碰网络、不写业务目录。
 func newDirectTestAgent(t *testing.T) *Agent {
 	t.Helper()
+	// 这组直出测试跑的是真实 ripgrep 入口（cap-code-rg 的 entry_point=rg）。
+	// 机器上没装 rg 时按环境前置条件显式跳过；装了 rg 时下面断言全部照常执行。
+	if _, err := exec.LookPath("rg"); err != nil {
+		t.Skipf("未安装 rg（ripgrep），跳过依赖真实工具的直出测试: %v", err)
+	}
 	dir := t.TempDir()
 	reg, err := registry.Load("../../step1")
 	if err != nil {
@@ -291,9 +297,14 @@ func TestDirectFrozenIsSlim(t *testing.T) {
 func TestRunToolDirectAcceptedExit(t *testing.T) {
 	a := newDirectTestAgent(t)
 	// rg 搜不到任何东西时退出码是 1，正好当「非 0 但有语义」的样本。
+	// 目标文件用临时文件（跨平台存在），不写死某台 Linux 机器的 /root 路径。
+	target := filepath.Join(t.TempDir(), "nomatch.txt")
+	if err := os.WriteFile(target, []byte("nothing to match here\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	res, err := a.RunToolDirect(context.Background(), DirectExec{
 		TaskID: "d-exit1", ToolID: "cap-code-rg",
-		Args:   []string{"--no-heading", "zzz-not-exist-pattern", "/root/super-agent-007/go.mod"},
+		Args:   []string{"--no-heading", "zzz-not-exist-pattern", target},
 		Prefix: "/audit", Source: "wecom-aibot",
 		ExitOK: []int{0, 1}, ExitNote: "1 = 检出候选，属正常结果",
 	})

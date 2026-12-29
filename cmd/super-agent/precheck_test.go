@@ -31,7 +31,21 @@ func TestPrecheckFactsFromLocalState(t *testing.T) {
 	}
 
 	d := &daemon{cfg: &config.Config{DataDir: dataDir}}
-	facts := d.precheck("先看下 " + doc + "，再看 trash 里还剩多少")
+	// 用短相对路径 ./report.md：Windows 的 t.TempDir() 绝对路径很长，
+	// 单条事实会被 80 字上限截断，测不到「3 行」这段。
+	oldwd, wdErr := os.Getwd()
+	if wdErr != nil {
+		t.Fatalf("getwd: %v", wdErr)
+	}
+	if err := os.Chdir(root); err != nil {
+		t.Fatalf("chdir: %v", err)
+	}
+	defer func() { _ = os.Chdir(oldwd) }()
+	// doc 仍在 root 下，确认它会落到这个相对路径上。
+	if _, err := os.Stat(doc); err != nil {
+		t.Fatalf("report.md 不存在: %v", err)
+	}
+	facts := d.precheck("先看下 ./report.md，再看 trash 里还剩多少")
 	joined := strings.Join(facts, " | ")
 
 	if !strings.Contains(joined, "report.md 存在（3 行") {
@@ -53,7 +67,9 @@ func TestPrecheckSkipsRoutePrefix(t *testing.T) {
 
 func TestPrecheckReportsMissingFile(t *testing.T) {
 	d := &daemon{}
-	missing := filepath.Join(t.TempDir(), "no", "such", "file.txt")
+	// 用短的不存在绝对路径：Windows 的 t.TempDir() 绝对路径太长，
+	// 事实会被 80 字上限截断，「不存在」三个字会丢。
+	missing := missingAbsPathForTest()
 	facts := d.precheck("读一下 " + missing)
 	if len(facts) == 0 || !strings.Contains(facts[0], "不存在") {
 		t.Fatalf("绝对路径不存在应报一声，得到：%v", facts)

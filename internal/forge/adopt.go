@@ -207,9 +207,11 @@ func (p *Pipeline) adoptOrWrap(ctx context.Context, taskID string, gap Gap, tr *
 		PrivateCLIOnly: privateCLI,
 	}
 	// 包装分支：入口改为包装脚本。
+	// 平台差异：Unix 写 wrapper.sh；Windows 按内容写 wrapper.cmd（Git Bash 调
+	// wrapper.sh）或 wrapper.ps1——见 adopt_wrapper_unix.go / adopt_wrapper_windows.go。
 	if decision.Branch == "wrap" && plan.Wrapper != "" {
-		wrapperPath := filepath.Join(stageDir, "wrapper.sh")
-		if err := os.WriteFile(wrapperPath, []byte(plan.Wrapper), 0o700); err != nil {
+		wrapperPath, err := writeWrapperFile(stageDir, plan.Wrapper)
+		if err != nil {
 			return err
 		}
 		entry.EntryPoint = wrapperPath

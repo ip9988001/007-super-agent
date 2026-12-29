@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // SessionBrief 是会话列表的一条（gateway GET /sessions 用）。
@@ -22,18 +23,51 @@ type SessionBrief struct {
 	CumTokens int64     `json:"cum_tokens"`
 	Status    string    `json:"status"`
 	LastTask  string    `json:"last_task"`
+	// Unread：LastAt 晚于 LastViewedAt（有未查看的新消息 → 侧栏绿点）；
+	// Running：该会话当前有任务在跑（→ 侧栏蓝点）。
+	Unread  bool `json:"unread"`
+	Running bool `json:"running"`
+	// Workspace 是会话所属工作目录（WebUI 左侧按工作区分组；旧会话空=默认工作区）。
+	Workspace string `json:"workspace,omitempty"`
+	// 子智能体会话元数据（主会话为空）：子会话出现在 /sessions 并带
+	// parent / origin / mode / label / delegation_depth。
+	ParentTaskID    string `json:"parent_task_id,omitempty"`
+	RootTaskID      string `json:"root_task_id,omitempty"`
+	Origin          string `json:"origin,omitempty"`
+	Mode            string `json:"mode,omitempty"`
+	Label           string `json:"label,omitempty"`
+	DelegationDepth int    `json:"delegation_depth,omitempty"`
 }
 
-// SessionRoundView 是会话详情里的一轮（展示用，原文已按 2000 字截断）。
+// workspaceOf 决定会话展示的工作目录：优先会话自己的 workspace；
+// 子智能体会话没有 workspace 时留空（UI 归入 AGENT-协作区）；其余回落到默认工作区。
+func (s *SessionStore) workspaceOf(st *SessionState) string {
+	if st == nil {
+		return ""
+	}
+	if st.Workspace != "" {
+		return st.Workspace
+	}
+	if st.Origin == "subagent" {
+		return ""
+	}
+	return s.DefaultWorkspace
+}
+
+// SessionRoundView 是会话详情里的一轮（展示用）。Reply 优先取落库全文；旧会话
+// 落库曾被截到 2000 字，若 artifacts/<taskID>/reply.md 更长则直接读产物全文。
 type SessionRoundView struct {
-	TS        time.Time `json:"ts"`
-	TaskID    string    `json:"task_id"`
-	TaskText  string    `json:"task_text"`
-	Reply     string    `json:"reply"`
-	Status    string    `json:"status"`
-	Title     string    `json:"title"`
-	TokensIn  int64     `json:"tokens_in"`
-	TokensOut int64     `json:"tokens_out"`
+	TS       time.Time `json:"ts"`
+	TaskID   string    `json:"task_id"`
+	TaskText string    `json:"task_text"`
+	// OriginalText 是用户原话（artifacts/<taskID>/original.txt，任务书改写前的原文）。
+	// WebUI「对话」页用它显示干净的用户气泡；「轨迹」页仍展示任务书全文 task_text。
+	OriginalText string `json:"original_text,omitempty"`
+	Reply        string `json:"reply"`
+	Status       string `json:"status"`
+	Title        string `json:"title"`
+	TokensIn     int64  `json:"tokens_in"`
+	TokensOut    int64  `json:"tokens_out"`
 	// CostCNYMilli 是这一轮任务的模型费用（厘），从 expense_ledger 按 task_id 汇总。
 	CostCNYMilli int64 `json:"cost_cny_milli"`
 }
@@ -89,9 +123,15 @@ func (s *SessionStore) ListSessions() any {
 		if st == nil {
 			continue
 		}
+		unread := st.Turns > 0 && (st.LastViewedAt.IsZero() || st.LastAt.After(st.LastViewedAt))
 		briefs = append(briefs, SessionBrief{
 			Key: k, SessionID: st.SessionID, Title: st.Title,
 			Turns: st.Turns, LastAt: st.LastAt, CumTokens: st.CumTokens,
+			Unread: unread, Running: s.running[k] > 0,
+			Workspace:    s.workspaceOf(st),
+			ParentTaskID: st.ParentTaskID, RootTaskID: st.RootTaskID,
+			Origin: st.Origin, Mode: st.SubagentMode, Label: st.Label,
+			DelegationDepth: st.DelegationDepth,
 		})
 	}
 	s.mu.Unlock()
@@ -108,6 +148,43 @@ func (s *SessionStore) ListSessions() any {
 		}
 	}
 	return briefs
+}
+
+// originalTaskText 读任务原话（artifacts/<taskID>/original.txt，任务书改写前）。
+// 不存在/不安全/非 UTF-8 都返回空串，由前端回退到任务书里解析【原话】。
+func (s *SessionStore) originalTaskText(taskID string) string {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" || filepath.Base(taskID) != taskID || strings.ContainsAny(taskID, `/\`) {
+		return ""
+	}
+	data, err := os.ReadFile(filepath.Join(s.dir, "artifacts", taskID, "original.txt"))
+	if err != nil {
+		return ""
+	}
+	t := strings.TrimSpace(string(data))
+	if t == "" || !utf8.ValidString(t) {
+		return ""
+	}
+	return truncateRunes(t, 4000)
+}
+
+// replyArtifactText 读该轮完整回复产物 artifacts/<taskID>/reply.md（阶段 23）：
+// 用于旧会话展示恢复（旧版 RecordRound 把 reply 截成 2000 字，但 agent/direct
+// 路径都先把完整回复写进了 reply.md）；不存在/不安全/非 UTF-8 返回空串。
+func (s *SessionStore) replyArtifactText(taskID string) string {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" || filepath.Base(taskID) != taskID || strings.ContainsAny(taskID, `/\`) {
+		return ""
+	}
+	data, err := os.ReadFile(filepath.Join(s.dir, "artifacts", taskID, "reply.md"))
+	if err != nil {
+		return ""
+	}
+	t := strings.TrimSpace(string(data))
+	if t == "" || !utf8.ValidString(t) {
+		return ""
+	}
+	return t
 }
 
 // SessionDetail 返回单个会话的简报 + 最近 n 轮；key 不存在返回 nil。
@@ -128,9 +205,17 @@ func (s *SessionStore) SessionDetail(key string, n int) any {
 	}
 	views := make([]SessionRoundView, 0, len(rounds))
 	for _, r := range rounds {
+		reply := r.Reply
+		// 旧会话兼容：落库被截断过、但 artifacts/<taskID>/reply.md 保留全文时，
+		// 展示优先用完整产物（新会话 Reply 已全文落库，通常长度相同）。
+		if full := s.replyArtifactText(r.TaskID); full != "" && len([]rune(full)) > len([]rune(reply)) {
+			reply = full
+		}
 		v := SessionRoundView{
-			TS: r.TS, TaskID: r.TaskID, TaskText: r.TaskText, Reply: r.Reply,
-			Status: r.Status, Title: truncateRunes(titleText(r.TaskText), 40),
+			TS: r.TS, TaskID: r.TaskID, TaskText: r.TaskText,
+			OriginalText: s.originalTaskText(r.TaskID),
+			Reply:        reply,
+			Status:       r.Status, Title: truncateRunes(titleText(r.TaskText), 40),
 			TokensIn: r.TokensIn, TokensOut: r.TokensOut,
 		}
 		if s.Ledger != nil && r.TaskID != "" {
@@ -143,6 +228,10 @@ func (s *SessionStore) SessionDetail(key string, n int) any {
 	brief := SessionBrief{
 		Key: key, SessionID: st.SessionID, Title: st.Title,
 		Turns: st.Turns, LastAt: st.LastAt, CumTokens: st.CumTokens,
+		Workspace:    s.workspaceOf(st),
+		ParentTaskID: st.ParentTaskID, RootTaskID: st.RootTaskID,
+		Origin: st.Origin, Mode: st.SubagentMode, Label: st.Label,
+		DelegationDepth: st.DelegationDepth,
 	}
 	if len(views) > 0 {
 		last := views[len(views)-1]

@@ -1,0 +1,48 @@
+{
+  "_comment": "示例文件（不是可用快照）：展示 save-env-snapshot.ps1 的输出结构与标准 C: 布局的默认值。真实快照请运行 install/save-env-snapshot.ps1 生成（它只收路径/开关，不收任何密钥）。root=EXAMPLE-ONLY 是有意的——照抄本文件不会改变任何环境，restore-session.ps1 会判为布局不一致并回退内置默认。",
+  "schema": 2,
+  "generated_at": "1970-01-01T00:00:00Z",
+  "root": "EXAMPLE-ONLY",
+  "roots": [
+    "C:\\sa007",
+    "C:\\tools",
+    "C:\\ProgramData\\super-agent"
+  ],
+  "machine_path": [
+    "C:\\sa007\\bin",
+    "C:\\tools\\bin",
+    "C:\\tools\\go\\bin",
+    "C:\\tools\\PortableGit\\cmd",
+    "C:\\tools\\python311",
+    "C:\\tools\\python311\\Scripts",
+    "C:\\tools\\node",
+    "C:\\tools\\uv"
+  ],
+  "user_path": [
+    "C:\\Users\\<user>\\AppData\\Local\\Programs\\Ollama"
+  ],
+  "machine_env": {
+    "SUPER_AGENT_ENV": "C:\\ProgramData\\super-agent\\.env",
+    "PYTHONUTF8": "1",
+    "PLAYWRIGHT_BROWSERS_PATH": "C:\\Users\\<user>\\AppData\\Local\\ms-playwright",
+    "UV_TOOL_DIR": "C:\\tools\\uv-tools",
+    "UV_TOOL_BIN_DIR": "C:\\tools\\bin",
+    "UV_CACHE_DIR": "C:\\tools\\uv-cache",
+    "PIP_CACHE_DIR": "C:\\Users\\<user>\\AppData\\Local\\pip\\Cache",
+    "npm_config_prefix": "C:\\tools\\node",
+    "npm_config_cache": "C:\\Users\\<user>\\AppData\\Local\\npm-cache",
+    "OLLAMA_MODELS": "C:\\ProgramData\\super-agent\\ollama-models",
+    "OLLAMA_HOST": "127.0.0.1:11434",
+    "JAVA_HOME": "C:\\tools\\jdk25",
+    "GHIDRA_INSTALL_DIR": "C:\\tools\\ghidra",
+    "CHROME_PATH": "C:\\sa007\\bin\\chrome-nosandbox.cmd",
+    "GOPATH": "C:\\tools\\gopath",
+    "GOMODCACHE": "C:\\tools\\gopath\\pkg\\mod",
+    "GOCACHE": "C:\\tools\\gocache",
+    "GOPROXY": "https://goproxy.cn,direct",
+    "GOFLAGS": "-mod=readonly",
+    "SUPER_AGENT_REPO_ROOT": "C:\\sa007\\repo",
+    "IMPECCABLE_SKILL_DIR": "C:\\sa007\\repo\\tools\\skills\\impeccable"
+  },
+  "user_env": {}
+}

@@ -1,0 +1,237 @@
+name: release
+
+# Windows 预编译 Release：
+#   - push tag v*：构建 007Agent-Win-win64.zip 并自动创建 GitHub Release
+#   - workflow_dispatch：手动构建，产物以 prerelease 形式挂到 v0.0.0-dev-build<N>（用于演练流水线）
+#
+# 需要在仓库 Secrets 里配置 PROMPT_KEY（与 scripts/seal-prompts 封存资产时用的是同一把）。
+# 它只经环境变量传入 go build 的 -ldflags，注入包级变量
+# 007-super-agent/internal/prompt.builtinPromptKey；workflow 不 echo 它、不写进任何产物文件。
+# Secret 缺失时构建仍成功，但 exe 没有内置 key（退化为必须在 .env 设置 PROMPT_KEY）。
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    name: build + package + release (windows-latest)
+    runs-on: windows-latest
+    env:
+      GOFLAGS: -mod=readonly
+      HAS_PROMPT_KEY: ${{ secrets.PROMPT_KEY != '' && '1' || '0' }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Build super-agent.exe (windows/amd64, builtin PROMPT_KEY via ldflags)
+        env:
+          PROMPT_KEY: ${{ secrets.PROMPT_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:CGO_ENABLED = '0'
+          $env:GOOS = 'windows'
+          $env:GOARCH = 'amd64'
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          $key = [string]$env:PROMPT_KEY
+          if ([string]::IsNullOrWhiteSpace($key)) {
+            Write-Host '::warning title=PROMPT_KEY secret is empty::secrets.PROMPT_KEY 未配置：本次 exe 未内置 PROMPT_KEY，安装后需在 .env 中设置 PROMPT_KEY。'
+            $ld = '-s -w'
+          } else {
+            Write-Host "PROMPT_KEY secret 已配置（长度 $($key.Length)），注入 builtinPromptKey（值不打印）"
+            $ld = "-s -w -X 007-super-agent/internal/prompt.builtinPromptKey=$key"
+          }
+          go build -ldflags $ld -o dist/super-agent.exe ./cmd/super-agent
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # 可选组件：仓库里有 cmd/ctxread 才编（当前仓库没有，跳过）
+          if (Test-Path -LiteralPath 'cmd/ctxread') {
+            go build -o dist/ctxread.exe ./cmd/ctxread
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Get-ChildItem dist -File | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: Assemble 007Agent-Win-win64.zip
+        env:
+          HAS_PROMPT_KEY: ${{ secrets.PROMPT_KEY != '' && '1' || '0' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          function Say([string]$m) { Write-Host ("[assemble] " + $m) }
+          try {
+            $isTag = $env:GITHUB_REF -like 'refs/tags/*'
+            $tag = if ($isTag) { $env:GITHUB_REF.Substring(10) } else { 'dev-build' + $env:GITHUB_RUN_NUMBER }
+            $pkgName = '007Agent-Win-win64'
+            $stageRoot = Join-Path $env:RUNNER_TEMP 'release-stage'
+            $pkgDir = Join-Path $stageRoot $pkgName
+            $tar = Join-Path $env:WINDIR 'System32\tar.exe'
+            Say "ref=$env:GITHUB_REF tag=$tag temp=$env:RUNNER_TEMP"
+            if (Test-Path -LiteralPath $stageRoot) { Remove-Item -LiteralPath $stageRoot -Recurse -Force }
+            New-Item -ItemType Directory -Path $pkgDir -Force | Out-Null
+
+            # 1) 仓库工作树（git archive HEAD：只含跟踪文件，不带 .git）
+            $srcZip = Join-Path $env:RUNNER_TEMP 'src.zip'
+            if (Test-Path -LiteralPath $srcZip) { Remove-Item -LiteralPath $srcZip -Force }
+            & git archive --format=zip --output $srcZip HEAD
+            $gitRc = $LASTEXITCODE
+            Say "git archive rc=$gitRc"
+            if ($gitRc -ne 0) { throw "git archive 失败 rc=$gitRc" }
+            Say ("src.zip = {0} bytes" -f (Get-Item -LiteralPath $srcZip).Length)
+            try {
+              Expand-Archive -LiteralPath $srcZip -DestinationPath $pkgDir -Force
+              Say 'extract via Expand-Archive ok'
+            } catch {
+              Say ("Expand-Archive 失败：$($_.Exception.Message)；回退 tar.exe 解压")
+              & $tar -xf $srcZip -C $pkgDir
+              if ($LASTEXITCODE -ne 0) { throw "tar 解压失败 rc=$LASTEXITCODE" }
+              Say 'extract via tar.exe ok'
+            }
+            Remove-Item -LiteralPath $srcZip -Force
+            Say ("extracted files = {0}" -f @(Get-ChildItem -LiteralPath $pkgDir -Recurse -File).Count)
+
+            # 2) 预编译 exe → bin/
+            $binDir = Join-Path $pkgDir 'bin'
+            New-Item -ItemType Directory -Path $binDir -Force | Out-Null
+            Copy-Item -LiteralPath 'dist/super-agent.exe' -Destination (Join-Path $binDir 'super-agent.exe') -Force
+            if (Test-Path -LiteralPath 'dist/ctxread.exe') {
+              Copy-Item -LiteralPath 'dist/ctxread.exe' -Destination (Join-Path $binDir 'ctxread.exe') -Force
+            }
+            # 2') 附带 install.ps1（已在 git archive 的工作树里；这里显式兜底确保一行式脚本一定在包里）
+            Copy-Item -LiteralPath 'install.ps1' -Destination (Join-Path $pkgDir 'install.ps1') -Force
+
+            # 3) Release 标记（版本/构建时间/是否内置 key；绝不写 key 本身或其任何片段）
+            $builtin = if ($env:HAS_PROMPT_KEY -eq '1') { 'yes' } else { 'no' }
+            $builtAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            $marker = @(
+              'product=007Agent-Win-win64'
+              "version=$tag"
+              "tag=$tag"
+              "commit=$env:GITHUB_SHA"
+              "built_at=$builtAt"
+              "builtin_prompt_key=$builtin"
+              'prebuilt_exe=bin/super-agent.exe'
+            ) -join "`n"
+            [System.IO.File]::WriteAllText((Join-Path $pkgDir 'RELEASE-WIN64.txt'), ($marker + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+
+            # 4) 打包（顶层目录 007Agent-Win-win64/）
+            # 注意：windows-latest 的 System32\tar.exe（bsdtar 3.8 / Server 2025）在本仓库上会 0xC0000005 崩溃，
+            # 所以直接用 Compress-Archive；条目分隔符在下一步统一成正斜杠。
+            $outZip = 'dist/007Agent-Win-win64.zip'
+            if (Test-Path -LiteralPath $outZip) { Remove-Item -LiteralPath $outZip -Force }
+            Say 'pack via Compress-Archive'
+            Compress-Archive -Path $pkgDir -DestinationPath $outZip -CompressionLevel Optimal
+            $zi = Get-Item -LiteralPath $outZip
+            Say ("zip = {0} bytes" -f $zi.Length)
+            if ($zi.Length -le 1024) { throw "zip 过小：$($zi.Length) bytes" }
+
+            # 5) 统一 zip 条目分隔符为正斜杠（Compress-Archive 在 Windows 上会写成反斜杠，Linux 解压会出错）
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $fixed = $outZip + '.fixed'
+            if (Test-Path -LiteralPath $fixed) { Remove-Item -LiteralPath $fixed -Force }
+            $backslash = 0
+            $entries = 0
+            $srcArc = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $outZip).Path)
+            try {
+              $dstArc = [System.IO.Compression.ZipFile]::Open($fixed, [System.IO.Compression.ZipArchiveMode]::Create)
+              try {
+                foreach ($e in $srcArc.Entries) {
+                  $name = $e.FullName.Replace('\', '/')
+                  if ($e.FullName -ne $name) { $backslash++ }
+                  $entries++
+                  if ($name.EndsWith('/')) { [void]$dstArc.CreateEntry($name); continue }
+                  $ne = $dstArc.CreateEntry($name, [System.IO.Compression.CompressionLevel]::Optimal)
+                  $inS = $e.Open()
+                  $outS = $ne.Open()
+                  try { $inS.CopyTo($outS) } finally { $outS.Dispose(); $inS.Dispose() }
+                }
+              } finally { $dstArc.Dispose() }
+            } finally { $srcArc.Dispose() }
+            Move-Item -LiteralPath $fixed -Destination $outZip -Force
+            Say ("zip entries normalized: entries={0} backslashFixed={1}" -f $entries, $backslash)
+
+            $zi = Get-Item -LiteralPath $outZip
+            Write-Host ("打包完成：{0}（{1:N1} MB）{2} bytes" -f $zi.FullName, ($zi.Length / 1MB), $zi.Length)
+            $sha = (Get-FileHash -LiteralPath $outZip -Algorithm SHA256).Hash
+            Write-Host "sha256=$sha"
+            # GitHub Actions 的 pwsh 包装器会用脚本结束时的 $LASTEXITCODE 作为 step 退出码：
+            # bsdtar 崩溃（0xC0000005）后即使已回退成功，也必须把 $LASTEXITCODE 归零。
+            $global:LASTEXITCODE = 0
+          } catch {
+            Write-Host ("::error::assemble failed: " + $_.Exception.Message)
+            Write-Host $_.ScriptStackTrace
+            exit 1
+          }
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          choco install innosetup -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "choco install innosetup failed rc=$LASTEXITCODE" }
+          $candidates = @(
+            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+            'C:\Program Files\Inno Setup 6\ISCC.exe'
+          )
+          $iscc = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            $found = Get-ChildItem -Path 'C:\Program Files*','C:\ProgramData\chocolatey' -Filter 'ISCC.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($found) { $iscc = $found.FullName }
+          }
+          if (-not $iscc) { throw 'ISCC.exe not found after installing Inno Setup' }
+          Write-Host "ISCC=$iscc"
+          $global:LASTEXITCODE = 0
+
+      - name: Build single-file installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $candidates = @(
+            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+            'C:\Program Files\Inno Setup 6\ISCC.exe'
+          )
+          $iscc = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            $found = Get-ChildItem -Path 'C:\Program Files*','C:\ProgramData\chocolatey' -Filter 'ISCC.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($found) { $iscc = $found.FullName }
+          }
+          if (-not $iscc) { throw 'ISCC.exe not found' }
+          $isTag = $env:GITHUB_REF -like 'refs/tags/*'
+          $version = if ($isTag) { $env:GITHUB_REF.Substring(10) -replace '^v', '' } else { '0.0.0' }
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "unexpected version from ref: $version" }
+          $setup = Join-Path $env:GITHUB_WORKSPACE 'dist\007Agent-Win-Setup.exe'
+          if (Test-Path -LiteralPath $setup) { Remove-Item -LiteralPath $setup -Force }
+          & $iscc "/DMyAppVersion=$version" 'installer\007Agent-Win-Setup.iss'
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed rc=$LASTEXITCODE" }
+          if (-not (Test-Path -LiteralPath $setup)) { throw "missing Setup.exe: $setup" }
+          $si = Get-Item -LiteralPath $setup
+          if ($si.Length -lt 10MB) { throw "Setup.exe unexpectedly small: $($si.Length) bytes" }
+          $sha = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLower()
+          Write-Host ("Setup.exe: {0} bytes, sha256={1}" -f $si.Length, $sha)
+          $global:LASTEXITCODE = 0
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v0.0.0-dev-build{0}', github.run_number) }}
+          name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('dev build {0}', github.run_number) }}
+          prerelease: ${{ !startsWith(github.ref, 'refs/tags/') }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          overwrite_files: true
+          files: |
+            dist/007Agent-Win-win64.zip
+            dist/007Agent-Win-Setup.exe

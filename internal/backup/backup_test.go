@@ -78,6 +78,8 @@ func testLedger(t *testing.T) (*ledger.Ledger, string) {
 	if err != nil {
 		t.Fatalf("ledger.Open: %v", err)
 	}
+	// Windows 上打开中的文件不能被 TempDir 清理删除：用例结束时先关账本。
+	t.Cleanup(func() { _ = ledger.Close(led) })
 	return led, dbPath
 }
 
@@ -209,16 +211,44 @@ func TestAskpassScriptHasNoToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read askpass: %v", err)
 	}
-	if st, err := os.Stat(p); err != nil {
-		t.Fatalf("stat askpass: %v", err)
-	} else if st.Mode().Perm()&0111 == 0 {
-		t.Fatalf("askpass 脚本必须可执行（git 要 exec 它），当前权限 %04o", st.Mode().Perm())
-	}
+	// 平台差异：Unix 查执行位（0711）；Windows 查 .cmd + 真实调用输出 Token。
+	checkAskpassPlatform(t, p, b)
 	if strings.Contains(string(b), "SECRET-TOKEN-123") {
 		t.Fatalf("askpass 脚本里绝不能出现 Token 值：%q", string(b))
 	}
 	if !strings.Contains(string(b), "SUPER_AGENT_GIT_TOKEN") {
 		t.Fatalf("askpass 脚本应从环境变量读 Token：%q", string(b))
+	}
+}
+
+// TestAskpassWorksWithRealGit 用真实 git 验证 askpass 脚本可被 Git 调用：
+// git credential fill 会按 GIT_ASKPASS 协议（提示串作为参数传入）取用户名/口令，
+// 这里要求它原样拿到 SUPER_AGENT_GIT_TOKEN（Unix .sh / Windows .cmd 同一语义）。
+func TestAskpassWorksWithRealGit(t *testing.T) {
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git 不在 PATH，跳过真实 askpass 调用断言")
+	}
+	p, err := writeAskpass()
+	if err != nil {
+		t.Fatalf("writeAskpass: %v", err)
+	}
+	defer os.Remove(p)
+	cmd := exec.Command(gitPath, "-c", "credential.helper=", "credential", "fill")
+	cmd.Env = append(os.Environ(),
+		"GIT_ASKPASS="+p, "GIT_TERMINAL_PROMPT=0",
+		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull,
+		"SUPER_AGENT_GIT_TOKEN=REAL-TOKEN-XYZ",
+	)
+	cmd.Stdin = strings.NewReader("protocol=https\nhost=example.com\n\n")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git credential fill: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	for _, want := range []string{"username=REAL-TOKEN-XYZ", "password=REAL-TOKEN-XYZ"} {
+		if !strings.Contains(string(out), want) {
+			t.Fatalf("git 未从 askpass 取到 Token（缺 %q）：\n%s", want, string(out))
+		}
 	}
 }
 

@@ -169,7 +169,7 @@ func dedupePlan(plan metaPlan) metaPlan {
 
 // tryMetaConfig 是元配置的本地直改：命中就改完直接交付，0 token。
 func (d *daemon) tryMetaConfig(env gateway.Envelope, cmdText string) (toolID, status string, ok bool) {
-	if d.settings == nil || !prompt.Enabled(d.mode) {
+	if d.settings == nil || d.shadow || !prompt.Enabled(d.mode) {
 		return "", "", false
 	}
 	plan, hit := parseMetaConfig(cmdText)

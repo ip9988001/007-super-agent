@@ -1,0 +1,16 @@
+# auto-ghidra
+
+## 一句话
+Automates Ghidra headless analysis for reverse engineering binaries and running scripts.
+
+## 何时用
+自动化逆向分析二进制文件、反编译或运行Ghidra脚本
+
+## 怎么调
+入口：`/usr/local/bin/ghidra`
+
+## 来源
+锻造注册（蓝图 ，风险 ）。
+
+## 验收
+退出码 0 为成功；失败返回 code 与 stderr 头 600 字。

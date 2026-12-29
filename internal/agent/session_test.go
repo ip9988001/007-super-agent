@@ -228,24 +228,45 @@ func TestSessionStore_SnapshotIsCopy(t *testing.T) {
 	}
 }
 
-func TestSessionRound_Truncation(t *testing.T) {
+// TestSessionRound_FullReplyAndContextTruncation（阶段 23）：
+// Reply 全文落库/展示；task_text 落库上限 8000；喂给模型的上下文仍截到 2000 字
+// 并注明后续见产物（展示与上下文解耦）。
+func TestSessionRound_FullReplyAndContextTruncation(t *testing.T) {
 	dir := t.TempDir()
 	s := NewSessionStore(dir)
 	key := "wecom:door-test7"
 	id := s.Ensure(key)
-	long := strings.Repeat("字", 3000)
-	if err := s.RecordRound(key, SessionRound{TaskID: "t", TaskText: long, Reply: long, Status: "done"}); err != nil {
+	longTask := strings.Repeat("甲", 9000)
+	longReply := strings.Repeat("答", 3000)
+	if err := s.RecordRound(key, SessionRound{TaskID: "t", TaskText: longTask, Reply: longReply, Status: "done"}); err != nil {
 		t.Fatal(err)
 	}
 	rounds := s.Rounds(id, 6)
 	if len(rounds) != 1 {
 		t.Fatalf("应读回 1 轮，得到 %d", len(rounds))
 	}
-	if n := len([]rune(rounds[0].TaskText)); n != SessionRoundTextRunes {
-		t.Fatalf("task_text 应截到 %d 字，得到 %d 字", SessionRoundTextRunes, n)
+	if n := len([]rune(rounds[0].TaskText)); n != SessionRoundTaskTextStoreRunes {
+		t.Fatalf("task_text 落库应截到 %d 字，得到 %d 字", SessionRoundTaskTextStoreRunes, n)
 	}
-	if n := len([]rune(rounds[0].Reply)); n != SessionRoundTextRunes {
-		t.Fatalf("reply 应截到 %d 字，得到 %d 字", SessionRoundTextRunes, n)
+	if n := len([]rune(rounds[0].Reply)); n != 3000 {
+		t.Fatalf("reply 应全文落库 3000 字，得到 %d 字", n)
+	}
+	ctx := FormatRounds(rounds)
+	if n := strings.Count(ctx, "答"); n != SessionRoundTextRunes {
+		t.Fatalf("模型上下文 reply 应截到 %d 字，实际 %d 字", SessionRoundTextRunes, n)
+	}
+	if n := strings.Count(ctx, "甲"); n != SessionRoundTextRunes {
+		t.Fatalf("模型上下文 task 应截到 %d 字，实际 %d 字", SessionRoundTextRunes, n)
+	}
+	if !strings.Contains(ctx, "上下文仅保留前 2000 字") {
+		t.Fatal("上下文截断时应注明后续内容见产物")
+	}
+	d, ok := s.SessionDetail(key, 5).(SessionDetailView)
+	if !ok || len(d.Rounds) != 1 {
+		t.Fatalf("SessionDetail 类型/条数不对：%T %v", s.SessionDetail(key, 5), d)
+	}
+	if n := len([]rune(d.Rounds[0].Reply)); n != 3000 {
+		t.Fatalf("SessionDetail 应展示全文 reply 3000 字，得到 %d 字", n)
 	}
 }
 

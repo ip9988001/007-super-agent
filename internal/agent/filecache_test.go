@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,6 +13,21 @@ import (
 	"007-super-agent/internal/executor"
 	"007-super-agent/internal/registry"
 )
+
+// toolActionJSON 用 encoding/json 拼 {"action":"tool",...}，避免把
+// Windows 路径里的反斜杠当成 JSON 转义（手工拼字符串会产出非法 JSON）。
+func toolActionJSON(t *testing.T, toolID string, inputs ...string) string {
+	t.Helper()
+	b, err := json.Marshal(map[string]any{
+		"action":  "tool",
+		"tool_id": toolID,
+		"inputs":  inputs,
+	})
+	if err != nil {
+		t.Fatalf("marshal action: %v", err)
+	}
+	return string(b)
+}
 
 // writeTempFile 写一个临时文件并返回路径（内容可指定）。
 func writeTempFile(t *testing.T, dir, name, content string) string {
@@ -48,10 +64,8 @@ func TestFileCacheHitAndMiss(t *testing.T) {
 	if !ok || got != "hello world\n第二行\n" {
 		t.Fatalf("落盘后重读应命中：ok=%v got=%q", ok, got)
 	}
-	// 缓存文件 0600 权限。
-	if fi, err := os.Stat(filepath.Join(dir, "cache", "file-read-cache.json")); err != nil || fi.Mode().Perm() != 0o600 {
-		t.Fatalf("缓存文件应 0600：%v %v", err, fi)
-	}
+	// 缓存文件 0600 权限（Windows 无 POSIX 权限位，见平台 helper）。
+	checkFileCachePerm(t, filepath.Join(dir, "cache", "file-read-cache.json"))
 }
 
 // TestFileCacheStaleOnSameSizeContentChange：同 mtime、同大小、内容变了，
@@ -295,10 +309,10 @@ func miniRegistryWithRead(t *testing.T, readScript string) *registry.Registry {
 	t.Helper()
 	dst := t.TempDir()
 	entries := []struct{ id, ep, contract string }{
-		{"test-echo", "echo", "exit 0"},
-		{"test-true", "true", "exit 0"},
-		{"test-false", "false", "exit 1"},
-		{"cap-ops-echo", "echo", "exit 0"},
+		{"test-echo", toolEchoEP(), "exit 0"},
+		{"test-true", toolTrueEP(), "exit 0"},
+		{"test-false", toolFalseEP(), "exit 1"},
+		{"cap-ops-echo", toolEchoEP(), "exit 0"},
 		{"cap-ops-read", readScript, "exit 0"},
 	}
 	var ents strings.Builder
@@ -386,10 +400,7 @@ func newCacheAgent(t *testing.T, call ModelCallFunc, readScript string, dataDir 
 func TestRunFileCacheCrossTask(t *testing.T) {
 	dir := t.TempDir()
 	counter := filepath.Join(dir, "counter.txt")
-	script := filepath.Join(dir, "readcount.sh")
-	if err := os.WriteFile(script, []byte("#!/bin/sh\necho x >> "+counter+"\ncat \"$1\"\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	script := writeReadCounterTool(t, dir, counter)
 	var sb strings.Builder
 	for i := 0; i < 200; i++ {
 		fmt.Fprintf(&sb, "第 %d 行内容 abcdefghij\n", i+1)
@@ -399,7 +410,7 @@ func TestRunFileCacheCrossTask(t *testing.T) {
 	cachePath := filepath.Join(dataDir, "cache", "file-read-cache.json")
 	fc := LoadFileCache(cachePath)
 
-	readJSON := `{"action":"tool","tool_id":"cap-ops-read","inputs":["` + big + `"]}`
+	readJSON := toolActionJSON(t, "cap-ops-read", big)
 	mkCall := func() ModelCallFunc {
 		return stubSeq([]string{readJSON, `{"action":"answer","text":"读完了"}`})
 	}
@@ -441,15 +452,12 @@ func TestRunFileCacheCrossTask(t *testing.T) {
 func TestRunFileCacheInvalidatesOnChange(t *testing.T) {
 	dir := t.TempDir()
 	counter := filepath.Join(dir, "counter.txt")
-	script := filepath.Join(dir, "readcount.sh")
-	if err := os.WriteFile(script, []byte("#!/bin/sh\necho x >> "+counter+"\ncat \"$1\"\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	script := writeReadCounterTool(t, dir, counter)
 	big := writeTempFile(t, dir, "big.txt", "旧内容第一行\n旧内容第二行\n")
 	dataDir := t.TempDir()
 	cachePath := filepath.Join(dataDir, "cache", "file-read-cache.json")
 	fc := LoadFileCache(cachePath)
-	readJSON := `{"action":"tool","tool_id":"cap-ops-read","inputs":["` + big + `"]}`
+	readJSON := toolActionJSON(t, "cap-ops-read", big)
 	mkCall := func() ModelCallFunc {
 		return stubSeq([]string{readJSON, `{"action":"answer","text":"读完了"}`})
 	}

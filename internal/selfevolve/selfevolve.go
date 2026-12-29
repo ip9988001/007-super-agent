@@ -171,6 +171,58 @@ func (l *Loop) maybeRun(now time.Time) {
 	}
 }
 
+// RunOnce 按计划任务方式无窗口跑一次自查/锻造/重建（super-agent selfevolve-run）：
+// 不检查 04:30–04:45 窗口，但沿用日期 marker 去重——当天已跑过的项跳过，
+// 因此与进程内循环或重复触发的任务不会双跑；周日同一轮顺带跑每周重建。
+// 返回第一个错误（其余项照常尝试并记日志）；影子模式只记一行「本应跑」，不执行。
+func (l *Loop) RunOnce(ctx context.Context, now time.Time) error {
+	date := now.Format("2006-01-02")
+	var firstErr error
+	record := func(err error) {
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if marker := readMarker(reviewMarkerFile(l.dataDir)); marker != date {
+		if l.shadow {
+			l.logShadowOnce("review", date)
+		} else if _, err := l.ReviewDaily(ctx, date); err != nil {
+			log.Printf("self-evolve once: 自查失败: %v", err)
+			record(err)
+		} else if err := writeMarker(reviewMarkerFile(l.dataDir), date); err != nil {
+			log.Printf("self-evolve once: 写自查标记失败: %v", err)
+			record(err)
+		}
+	}
+	if l.Forge != nil {
+		if marker := readMarker(forgeMarkerFile(l.dataDir)); marker != date {
+			if l.shadow {
+				l.logShadowOnce("forge", date)
+			} else if err := l.runForge(now, date); err != nil {
+				log.Printf("self-evolve once: 锻造处理失败: %v", err)
+				record(err)
+			} else if err := writeMarker(forgeMarkerFile(l.dataDir), date); err != nil {
+				log.Printf("self-evolve once: 写锻造标记失败: %v", err)
+				record(err)
+			}
+		}
+	}
+	if now.Weekday() == RebuildWeekday {
+		if marker := readMarker(rebuildMarkerFile(l.dataDir)); marker != date {
+			if l.shadow {
+				l.logShadowOnce("rebuild", date)
+			} else if _, err := l.RebuildWeekly(ctx, date); err != nil {
+				log.Printf("self-evolve once: 重建失败: %v", err)
+				record(err)
+			} else if err := writeMarker(rebuildMarkerFile(l.dataDir), date); err != nil {
+				log.Printf("self-evolve once: 写重建标记失败: %v", err)
+				record(err)
+			}
+		}
+	}
+	return firstErr
+}
+
 // logShadowOnce 在影子模式下记一行“本应自查”日志；同一日期同一事项只记一次。
 func (l *Loop) logShadowOnce(kind, date string) {
 	key := kind + ":" + date

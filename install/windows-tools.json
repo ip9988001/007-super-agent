@@ -1,0 +1,317 @@
+{
+  "schema": 1,
+  "generated": "2026-12-16",
+  "description": "007 超级 Agent 39 个工具（README install-toolchain.sh 口径）的 Windows 适配清单。install-007.ps1 按本清单执行；TOOLS-WINDOWS.md 为人读版本。",
+  "methods": {
+    "builtin": "系统已有命令（如 Windows 自带 curl）或随其他工具自带（npm 随 node）；只验证。",
+    "zip": "下载 zip/7zexe 压缩包解压到 ToolsDir\\<dest>，定位 bin 后把所在目录写进 PATH。",
+    "single": "下载单文件 exe 到 ToolsDir\\bin\\<destname>。",
+    "exe": "下载官方安装器静默安装（如 python-3.11.2-amd64.exe）。",
+    "npm": "npm install -g <npm_package>（需 node/npm 已装）。",
+    "uv": "uv tool install <uv_spec>，shim 落到 ToolsDir\\bin（UV_TOOL_BIN_DIR）。",
+    "winget": "winget install --id <winget>（本机无 winget 时回退 url；都没有则记 skipped）。",
+    "seed": "私密种子文件（scripts/seed-tools.sh 恢复），不经公网下载；只检查文件是否存在。",
+    "replacement": "Windows 无官方二进制，安装兼容 shim 用等价实现替代（install\\shims\\<name>.cmd → InstallDir\\bin），按 verify 自检。",
+    "unavailable": "Windows 无官方可用二进制且无等价替代；明确记 unavailable。"
+  },
+  "tools": [
+    {
+      "name": "agent-reach", "title": "agent-reach", "category": "fetch",
+      "linux_version": "1.6.0", "windows_version": "1.6.0 (git tag v1.6.0)",
+      "core": false, "method": "uv", "uv_spec": "git+https://github.com/Panniantong/agent-reach.git@v1.6.0",
+      "bin": ["agent-reach.exe"], "verify": "agent-reach help", "adapt": "native",
+      "adapt_note": "uv tool 安装后在 ToolsDir\\bin 生成 agent-reach.exe；--version 上游不支持，用 help 验证。"
+    },
+    {
+      "name": "playwright", "title": "Playwright CLI", "category": "fetch",
+      "linux_version": "1.64.1", "windows_version": "1.64.1",
+      "core": false, "method": "npm", "npm_package": "playwright@1.64.1",
+      "bin": ["playwright.cmd", "npx.cmd"], "verify": "playwright --version", "adapt": "native",
+      "adapt_note": "npm 全局命令是 .cmd，Go os/exec 与 cmd 均可直接执行；浏览器需再跑 npx playwright install chromium。"
+    },
+    {
+      "name": "lightpanda", "title": "lightpanda (replacement shim)", "category": "fetch",
+      "linux_version": "1.1.0-nightly", "windows_version": "replacement: headless Chromium (Playwright chromium via chrome-nosandbox)",
+      "core": false, "method": "replacement", "bin": ["lightpanda.cmd"],
+      "shim_source": "install/shims/lightpanda.cmd",
+      "verify": "lightpanda version", "adapt": "replacement",
+      "adapt_note": "官方 nightly 仅发布 linux/macos 二进制，无 Windows 构建。改为安装 install/shims/lightpanda.cmd 到 InstallDir\\bin：lightpanda version 输出替代说明+Chromium 版本，lightpanda fetch <url> / lightpanda <url> 经同目录 chrome-nosandbox.cmd（Playwright chromium --headless=new --dump-dom）输出渲染后的 HTML DOM；--dump markdown/semantic_tree 兼容接受但降级为 HTML，serve/mcp 不支持。"
+    },
+    {
+      "name": "scrapling", "title": "scrapling", "category": "fetch",
+      "linux_version": "0.5", "windows_version": "0.5",
+      "core": false, "method": "uv", "uv_spec": "scrapling[all]==0.5",
+      "bin": ["scrapling.exe"], "verify": "scrapling --version", "adapt": "native",
+      "adapt_note": "uv tool 安装；CLI 需 [all] extra。"
+    },
+    {
+      "name": "httpx", "title": "httpx (CLI)", "category": "fetch",
+      "linux_version": "0.28.1", "windows_version": "0.28.1",
+      "core": false, "method": "uv", "uv_spec": "httpx[cli]==0.28.1",
+      "bin": ["httpx.exe"], "verify": "httpx --help", "adapt": "native",
+      "adapt_note": "uv tool 安装；命令名与 Python 库同名，.exe shim 在 ToolsDir\\bin 不冲突。"
+    },
+    {
+      "name": "yt-dlp", "title": "yt-dlp", "category": "fetch",
+      "linux_version": "2026.10.21", "windows_version": "2026.10.21",
+      "core": true, "method": "single", "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.10.21/yt-dlp.exe",
+      "destname": "yt-dlp.exe", "bin": ["yt-dlp.exe"], "verify": "yt-dlp --version", "adapt": "native",
+      "adapt_note": "官方单文件 exe。"
+    },
+    {
+      "name": "curl", "title": "curl", "category": "fetch",
+      "linux_version": "7.88.1", "windows_version": "Windows 内置（版本随系统）",
+      "core": true, "method": "builtin", "winget": "curl.curl",
+      "bin": ["curl.exe"], "verify": "curl --version", "adapt": "native",
+      "adapt_note": "Windows 10 1803+/Server 2019+ 自带 System32\\curl.exe；版本与 Linux 钉死的 7.88.1 不同，功能兼容。"
+    },
+    {
+      "name": "gh", "title": "GitHub CLI", "category": "fetch",
+      "linux_version": "2.103.2", "windows_version": "2.103.2",
+      "core": false, "method": "zip", "winget": "GitHub.cli",
+      "url": "https://github.com/cli/cli/releases/download/v2.103.2/gh_2.103.2_windows_amd64.zip",
+      "dest": "gh", "bin": ["gh.exe"], "verify": "gh --version", "adapt": "native",
+      "adapt_note": "官方 windows_amd64.zip；登录态用 GITHUB_TOKEN 环境变量或 gh auth login。"
+    },
+    {
+      "name": "camoufox", "title": "camoufox", "category": "fetch",
+      "linux_version": "0.5.9", "windows_version": "0.5.9",
+      "core": false, "method": "uv", "uv_spec": "camoufox==0.5.9",
+      "bin": ["camoufox.exe"], "verify": "camoufox version", "adapt": "native",
+      "adapt_note": "Linux 侧是 Python API（python3 -c import camoufox）；Windows 用 uv tool 安装带 CLI 的同一包，等效可用。上游 CLI 只有子命令 version（无 --version），验证用 camoufox version。"
+    },
+    {
+      "name": "chrome-nosandbox", "title": "chrome-nosandbox", "category": "fetch",
+      "linux_version": "playwright chromium 封装", "windows_version": "playwright chromium 封装",
+      "core": false, "method": "shim", "bin": ["chrome-nosandbox.cmd"],
+      "verify": "chrome-nosandbox --dump-dom about:blank", "adapt": "shim",
+      "adapt_note": "安装脚本在 InstallDir\\bin 生成 chrome-nosandbox.cmd：按 CHROME_EXE → CHROME_PATH → PLAYWRIGHT_BROWSERS_PATH（缺省<ToolsDir 上级>\\ms-playwright）→ %LOCALAPPDATA%\\ms-playwright 定位 chromium-*\\chrome-win*\\chrome.exe，加 --headless=new --no-sandbox --disable-dev-shm-usage --disable-gpu。注意 --version 会被 headless Chrome 挂住，验证用 --dump-dom about:blank（exit 0，输出 html）。"
+    },
+    {
+      "name": "rea", "title": "rea (rea-agents)", "category": "code",
+      "linux_version": "6.8.0", "windows_version": "6.8.0",
+      "core": false, "method": "npm", "npm_package": "rea-agents@6.8.0",
+      "bin": ["rea.cmd"], "verify": "rea --version", "adapt": "native",
+      "adapt_note": "npm 全局命令 rea.cmd。"
+    },
+    {
+      "name": "codegraph", "title": "codegraph", "category": "code",
+      "linux_version": "1.6.2", "windows_version": "1.6.2",
+      "core": false, "method": "npm", "npm_package": "@colbymchenry/codegraph@1.6.2",
+      "bin": ["codegraph.cmd"], "verify": "codegraph --version", "adapt": "native",
+      "adapt_note": "npm 全局命令 codegraph.cmd。"
+    },
+    {
+      "name": "semgrep", "title": "semgrep", "category": "code",
+      "linux_version": "1.182.1", "windows_version": "1.182.1",
+      "core": false, "method": "uv", "uv_spec": "semgrep==1.182.1",
+      "bin": ["semgrep.exe"], "verify": "semgrep --version", "adapt": "native",
+      "adapt_note": "uv tool 安装；若无 Windows wheel，uv 会尝试源码构建（需编译器），失败仅记入报告不阻断。"
+    },
+    {
+      "name": "ast-grep", "title": "ast-grep", "category": "code",
+      "linux_version": "0.51.0", "windows_version": "0.51.0",
+      "core": false, "method": "zip",
+      "url": "https://github.com/ast-grep/ast-grep/releases/download/0.51.0/app-x86_64-pc-windows-msvc.zip",
+      "dest": "ast-grep", "bin": ["ast-grep.exe", "sg.exe"], "verify": "ast-grep --version", "adapt": "native",
+      "adapt_note": "官方 app-x86_64-pc-windows-msvc.zip；若只含 sg.exe，安装脚本补 ast-grep.cmd → sg.exe。"
+    },
+    {
+      "name": "trivy", "title": "trivy", "category": "code",
+      "linux_version": "0.76.1", "windows_version": "0.76.1",
+      "core": false, "method": "zip",
+      "url": "https://github.com/aquasecurity/trivy/releases/download/v0.76.1/trivy_0.76.1_windows-64bit.zip",
+      "dest": "trivy", "bin": ["trivy.exe"], "verify": "trivy --version", "adapt": "native",
+      "adapt_note": "官方 Windows-64bit.zip（约 54MB）。"
+    },
+    {
+      "name": "gitleaks", "title": "gitleaks", "category": "code",
+      "linux_version": "8.30.1", "windows_version": "8.30.1",
+      "core": true, "method": "zip",
+      "url": "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_windows_x64.zip",
+      "dest": "gitleaks", "bin": ["gitleaks.exe"], "verify": "gitleaks version", "adapt": "native",
+      "adapt_note": "官方 windows_x64.zip。"
+    },
+    {
+      "name": "bandit", "title": "bandit", "category": "code",
+      "linux_version": "1.9.4", "windows_version": "1.9.4",
+      "core": false, "method": "uv", "uv_spec": "bandit==1.9.4",
+      "bin": ["bandit.exe"], "verify": "bandit --version", "adapt": "native",
+      "adapt_note": "uv tool 安装。"
+    },
+    {
+      "name": "pip-audit", "title": "pip-audit", "category": "code",
+      "linux_version": "2.10.1", "windows_version": "2.10.1",
+      "core": false, "method": "uv", "uv_spec": "pip-audit==2.10.1",
+      "bin": ["pip-audit.exe"], "verify": "pip-audit --version", "adapt": "native",
+      "adapt_note": "uv tool 安装。"
+    },
+    {
+      "name": "ghidra", "title": "Ghidra", "category": "code",
+      "linux_version": "12.2", "windows_version": "12.2",
+      "core": false, "method": "zip",
+      "url": "https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.2_build/ghidra_12.2_PUBLIC_20261016.zip",
+      "dest": "ghidra", "bin": [], "find_dir": "analyzeHeadless.bat",
+      "verify": "ghidra --version", "adapt": "shim", "post": "ghidra", "needs": ["java"],
+      "adapt_note": "约 570MB zip，需 Temurin JDK 25；安装脚本解压后生成 ghidra.cmd 包装 <dest>\\ghidra_*_PUBLIC\\support\\analyzeHeadless.bat。默认只在 -Tools all 时安装。"
+    },
+    {
+      "name": "rg", "title": "ripgrep", "category": "code",
+      "linux_version": "13.0.0", "windows_version": "13.0.0",
+      "core": true, "method": "zip", "winget": "BurntSushi.ripgrep.MSVC",
+      "url": "https://github.com/BurntSushi/ripgrep/releases/download/13.0.0/ripgrep-13.0.0-x86_64-pc-windows-msvc.zip",
+      "dest": "rg", "bin": ["rg.exe"], "verify": "rg --version", "adapt": "native",
+      "adapt_note": "官方 windows-msvc.zip（约 1.7MB）。"
+    },
+    {
+      "name": "git", "title": "Git for Windows (PortableGit)", "category": "code",
+      "linux_version": "2.39.5", "windows_version": "2.56.1 (PortableGit，已验证)",
+      "core": true, "method": "zip", "archive": "7zexe", "winget": "Git.Git",
+      "url": "https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.1/PortableGit-2.56.1-64-bit.7z.exe",
+      "exe_args": ["-o", "{DEST}", "-y"],
+      "dest": "PortableGit", "find_dir": "git.exe", "bin": ["git.exe", "bash.exe"],
+      "verify": "git --version", "adapt": "bash",
+      "adapt_note": "PortableGit 7z 自解压包静默解压到 ToolsDir\\PortableGit（含 cmd\\git.exe 与 bin\\bash.exe）；.sh 入口经 Git Bash 执行。已装 Git 的机器跳过。"
+    },
+    {
+      "name": "claude-seo", "title": "claude-seo (SEO 脚本)", "category": "seo",
+      "linux_version": "无独立版本号（seo-toolkit 种子）", "windows_version": "同左（种子）",
+      "core": false, "method": "seed", "seed_path": "tools/seo-toolkit/claude-seo/scripts/claude-seo",
+      "bin": [], "verify": "", "adapt": "bash",
+      "adapt_note": "无扩展名 shell 脚本，仅随私密种子提供；Windows 用 Git Bash 调：bash tools/seo-toolkit/claude-seo/scripts/claude-seo。"
+    },
+    {
+      "name": "geo-seo-aeo", "title": "geo-seo-aeo (SEO 脚本)", "category": "seo",
+      "linux_version": "无独立版本号（seo-toolkit 种子）", "windows_version": "同左（种子）",
+      "core": false, "method": "seed", "seed_path": "tools/seo-toolkit/geo-seo-aeo-skill/scripts/audit.py",
+      "bin": [], "verify": "", "adapt": "script",
+      "adapt_note": "Python 脚本（registry 入口 python3 tools/.../audit.py）；Windows 经 python3 shim 执行。"
+    },
+    {
+      "name": "content-scorers", "title": "content-scorers (SEO 脚本)", "category": "seo",
+      "linux_version": "无独立版本号（seo-toolkit 种子）", "windows_version": "同左（种子）",
+      "core": false, "method": "seed", "seed_path": "tools/seo-toolkit/claude-seo/scripts/content_quality.py",
+      "bin": [], "verify": "", "adapt": "script",
+      "adapt_note": "Python 脚本（registry 入口 python3 tools/.../content_quality.py）；Windows 经 python3 shim 执行。"
+    },
+    {
+      "name": "hyperframes", "title": "HyperFrames CLI", "category": "design",
+      "linux_version": "0.9.63", "windows_version": "0.9.63",
+      "core": false, "method": "npm", "npm_package": "hyperframes@0.9.63",
+      "bin": ["hyperframes.cmd"], "verify": "hyperframes --version", "adapt": "native",
+      "adapt_note": "npm 全局命令 hyperframes.cmd；registry 入口 npx hyperframes 也可用。"
+    },
+    {
+      "name": "impeccable", "title": "impeccable (设计 skill CLI)", "category": "design",
+      "linux_version": "4.7.0", "windows_version": "4.7.0（私有种子）",
+      "core": false, "method": "seed", "seed_path": "tools/skills/impeccable/scripts/impeccable",
+      "bin": [], "verify": "", "adapt": "bash",
+      "adapt_note": "公开源无此物，仅私密种子提供；Windows 用 Git Bash 调种子脚本。"
+    },
+    {
+      "name": "python3", "title": "Python 3", "category": "runtime",
+      "linux_version": "3.11.2", "windows_version": "3.11.2",
+      "core": true, "method": "exe", "winget": "Python.Python.3.11",
+      "url": "https://www.python.org/ftp/python/3.11.2/python-3.11.2-amd64.exe",
+      "dest": "python311", "exe_args": ["/quiet", "InstallAllUsers=0", "TargetDir={DEST}", "Include_pip=1", "Include_launcher=0", "PrependPath=0", "Include_test=0", "SimpleInstall=1"],
+      "post": "python", "bin": ["python.exe"], "verify": "python3 --version", "adapt": "native",
+      "adapt_note": "静默装到 ToolsDir\\python311；post 生成 python3.exe 硬链接（同目录定位 python311.dll）与 InstallDir\\bin\\python3.cmd shim，绕开 WindowsApps 的 Microsoft Store 占位。"
+    },
+    {
+      "name": "node", "title": "Node.js", "category": "runtime",
+      "linux_version": "v22.23.4", "windows_version": "v22.23.4",
+      "core": true, "method": "zip",
+      "url": "https://nodejs.org/dist/v22.23.4/node-v22.23.4-win-x64.zip",
+      "dest": "node", "find_dir": "node.exe", "bin": ["node.exe", "npm.cmd", "npx.cmd"],
+      "verify": "node --version", "adapt": "native",
+      "adapt_note": "官方 win-x64.zip（约 35MB），自带 npm.cmd/npx.cmd/corepack.cmd；.js/.cjs 入口经 node 执行。"
+    },
+    {
+      "name": "npm", "title": "npm", "category": "runtime",
+      "linux_version": "10.9.9", "windows_version": "随 node v22.23.4 自带",
+      "core": true, "method": "builtin", "bin": ["npm.cmd"], "verify": "npm --version",
+      "adapt": "native", "needs": ["node"],
+      "adapt_note": "随 node 官方 zip 自带，不单独下载；实际版本以 node 包内为准。"
+    },
+    {
+      "name": "uv", "title": "uv", "category": "runtime",
+      "linux_version": "0.13.5", "windows_version": "0.13.5",
+      "core": true, "method": "zip",
+      "url": "https://github.com/astral-sh/uv/releases/download/0.13.5/uv-x86_64-pc-windows-msvc.zip",
+      "dest": "uv", "bin": ["uv.exe", "uvx.exe"], "verify": "uv --version", "adapt": "native",
+      "adapt_note": "官方 windows-msvc.zip；uv tool install 的 shim 由安装脚本指到 ToolsDir\\bin（UV_TOOL_BIN_DIR）。"
+    },
+    {
+      "name": "yarn", "title": "Yarn", "category": "runtime",
+      "linux_version": "1.22.22", "windows_version": "1.22.22",
+      "core": false, "method": "npm", "npm_package": "yarn@1.22.22",
+      "bin": ["yarn.cmd"], "verify": "yarn --version", "adapt": "native",
+      "adapt_note": "npm 全局安装 yarn.cmd。"
+    },
+    {
+      "name": "java", "title": "Temurin JDK 25", "category": "runtime",
+      "linux_version": "Temurin 25.0.5", "windows_version": "Temurin 25 GA（Adoptium API latest，期望 25.0.5）",
+      "core": false, "method": "zip",
+      "url": "https://api.adoptium.net/v3/binary/latest/25/ga/windows/x64/jdk/hotspot/normal/eclipse",
+      "dest": "jdk25", "find_dir": "java.exe", "bin": ["java.exe"],
+      "verify": "java -version", "adapt": "native",
+      "adapt_note": "约 190MB zip；解压后把 java.exe 所在 bin 目录加入 PATH。Ghidra 依赖它。"
+    },
+    {
+      "name": "pandoc", "title": "pandoc", "category": "runtime",
+      "linux_version": "2.17.1.1", "windows_version": "2.17.1.1",
+      "core": false, "method": "zip",
+      "url": "https://github.com/jgm/pandoc/releases/download/2.17.1.1/pandoc-2.17.1.1-windows-x86_64.zip",
+      "dest": "pandoc", "bin": ["pandoc.exe"], "verify": "pandoc --version", "adapt": "native",
+      "adapt_note": "官方 windows-x86_64.zip（约 22MB）。"
+    },
+    {
+      "name": "ffmpeg", "title": "FFmpeg", "category": "runtime",
+      "linux_version": "5.1.9", "windows_version": "winget Gyan.FFmpeg / gyan release（版本随源）",
+      "core": false, "method": "winget", "winget": "Gyan.FFmpeg",
+      "url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip", "archive": "zip",
+      "dest": "ffmpeg", "bin": ["ffmpeg.exe", "ffprobe.exe"], "verify": "ffmpeg -version", "adapt": "native",
+      "adapt_note": "winget 优先；无 winget 时回退 BtbN/FFmpeg-Builds master-latest win64-gpl（gyan.dev 实测仅 ~50KB/s；版本随源，与 Linux 钉死的 5.1.9 不同，报告记录实际版本）。"
+    },
+    {
+      "name": "edge-tts", "title": "edge-tts", "category": "runtime",
+      "linux_version": "7.3.1", "windows_version": "7.3.1",
+      "core": false, "method": "uv", "uv_spec": "edge-tts==7.3.1",
+      "bin": ["edge-tts.exe"], "verify": "edge-tts --version", "adapt": "native",
+      "adapt_note": "uv tool 安装。"
+    },
+    {
+      "name": "jq", "title": "jq", "category": "runtime",
+      "linux_version": "1.6", "windows_version": "1.6",
+      "core": true, "method": "single", "winget": "jqlang.jq",
+      "url": "https://github.com/jqlang/jq/releases/download/jq-1.6/jq-win64.exe",
+      "destname": "jq.exe", "bin": ["jq.exe"], "verify": "jq --version", "adapt": "native",
+      "adapt_note": "官方 jq-win64.exe 单文件（约 3.5MB）。"
+    },
+    {
+      "name": "tesseract", "title": "Tesseract OCR", "category": "runtime",
+      "linux_version": "5.3.0", "windows_version": "UB-Mannheim 5.4.0.20240606（GitHub 安装器）",
+      "core": false, "method": "exe",
+      "url": "https://github.com/UB-Mannheim/tesseract/releases/download/v5.4.0.20240606/tesseract-ocr-w64-setup-5.4.0.20240606.exe",
+      "dest": "Tesseract-OCR", "exe_args": ["/S"], "nsis_dest": true,
+      "bin": ["tesseract.exe"], "verify": "tesseract --version", "adapt": "native",
+      "adapt_note": "有 winget 时可 winget 装；无 winget 走 GitHub UB-Mannheim v5.4.0.20240606 NSIS 安装器：/S 静默，/D=<ToolsDir>\\Tesseract-OCR 作为最后一个参数且不加引号，装进 -ToolsDir 指定的工具目录（默认 C:\\tools，可参数覆盖）。"
+    },
+    {
+      "name": "magick", "title": "ImageMagick", "category": "runtime",
+      "linux_version": "6.9.11-60", "windows_version": "ImageMagick 7.1.2-39 Q16 x64 (portable)",
+      "core": false, "method": "zip", "archive": "7z",
+      "url": "https://download.imagemagick.org/archive/binaries/ImageMagick-7.1.2-39-portable-Q16-x64.7z",
+      "dest": "magick", "bin": ["magick.exe"], "verify": "magick --version", "adapt": "native",
+      "adapt_note": "官方 portable 7z（约 12MB），用 7zr.exe 解压到 ToolsDir\\magick；主版本 7.x 与 Linux 6.9.11-60 不同，magick.exe 命令名一致。"
+    },
+    {
+      "name": "mpv", "title": "mpv", "category": "runtime",
+      "linux_version": "0.35.1", "windows_version": "shinchiro 构建 20261210-git-afd386480c",
+      "core": false, "method": "zip", "archive": "7z",
+      "url": "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261210/mpv-x86_64-20261210-git-afd386480c.7z",
+      "dest": "mpv", "bin": ["mpv.exe"], "verify": "mpv --version", "adapt": "native",
+      "adapt_note": "无 winget 时用 shinchiro/mpv-winbuild-cmake 的 20261210 7z 构建（约 34MB），7zr.exe 解压到 ToolsDir\\mpv；版本随源。"
+    }
+  ]
+}

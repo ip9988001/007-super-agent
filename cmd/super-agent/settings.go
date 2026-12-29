@@ -59,6 +59,10 @@ func (v *settingsView) Save(patch map[string]string) (map[string]any, error) {
 	if len(patch) == 0 {
 		return nil, fmt.Errorf("settings: 没有要改的字段")
 	}
+	// 目标目录可能还不存在（Windows 首次保存 %ProgramData%\super-agent\.env 时常见）。
+	if err := os.MkdirAll(filepath.Dir(v.envPath), 0o700); err != nil {
+		return nil, fmt.Errorf("settings: 建配置目录失败: %w", err)
+	}
 	for k, val := range patch {
 		if !settingsAllowed[k] {
 			return nil, fmt.Errorf("settings: 不允许修改 %s", k)

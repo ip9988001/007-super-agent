@@ -29,6 +29,33 @@ var schemaSQL string
 type Ledger struct {
 	db *sql.DB
 	mu sync.RWMutex
+	// taskParents 是进程内 task_id → parent_task_id 的登记表：子智能体任务
+	// 注册后，llm 记账（只带 taskID）也能把 parent_task_id 写进费用行。
+	taskParents map[string]string
+}
+
+// RegisterTaskParent 登记某任务的父任务号（子智能体任务启动时调用）。
+// 空 taskID 或空 parentTaskID 忽略；可重复调用覆盖。
+func (l *Ledger) RegisterTaskParent(taskID, parentTaskID string) {
+	if l == nil || taskID == "" || parentTaskID == "" {
+		return
+	}
+	l.mu.Lock()
+	if l.taskParents == nil {
+		l.taskParents = map[string]string{}
+	}
+	l.taskParents[taskID] = parentTaskID
+	l.mu.Unlock()
+}
+
+// TaskParent 查进程内登记过的父任务号（没有返回空串）。
+func (l *Ledger) TaskParent(taskID string) string {
+	if l == nil || taskID == "" {
+		return ""
+	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.taskParents[taskID]
 }
 
 // Open 打开（不存在则创建）ledger.db，建五张表。path 的父目录不存在时自动创建。
@@ -118,6 +145,21 @@ func Open(path string) (*Ledger, error) {
 			}
 		}
 	}
+	// 迁移：子智能体任务行携带 parent_task_id（execution_ledger / expense_ledger）。
+	// 旧库没有该列，用 ALTER TABLE 补；旧行默认为空（主任务）。
+	for _, tbl := range []string{"execution_ledger", "expense_ledger"} {
+		var n int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('` + tbl + `') WHERE name = 'parent_task_id'`).Scan(&n); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("ledger migrate check %s.parent_task_id: %w", tbl, err)
+		}
+		if n == 0 {
+			if _, err := db.Exec(`ALTER TABLE ` + tbl + ` ADD COLUMN parent_task_id TEXT NOT NULL DEFAULT ''`); err != nil {
+				db.Close()
+				return nil, fmt.Errorf("ledger migrate add %s.parent_task_id: %w", tbl, err)
+			}
+		}
+	}
 	// 索引：R 批 37 号，idx_inbox_deadline 必须在 deadline 列迁移之后建——
 	// 旧表没有 deadline 列时，在 schema.sql 里建这个索引会让 Open 直接失败
 	// （老行迁移测试复现），所以放这里。
@@ -129,7 +171,7 @@ func Open(path string) (*Ledger, error) {
 		db.Close()
 		return nil, fmt.Errorf("ledger ping: %w", err)
 	}
-	return &Ledger{db: db}, nil
+	return &Ledger{db: db, taskParents: map[string]string{}}, nil
 }
 
 // Close 关闭账本。
@@ -196,6 +238,7 @@ type ExecutionRecord struct {
 	StageNo      int    // 第 14 步 B-06：长任务已完成 Stage 号，0 表示非分片记录
 	ArtifactPath string // 第 14 步 B-06：该 Stage 的落盘产物路径
 	Mode         string // 执行档位：unrestricted / safe
+	ParentTaskID string // 子智能体任务行携带的父任务号（空=主任务）
 }
 
 // RecordExecution 写一行执行回执。失败返回错误。
@@ -209,13 +252,16 @@ func (l *Ledger) RecordExecution(r ExecutionRecord) (int64, error) {
 			r.Status = "failure"
 		}
 	}
+	if r.ParentTaskID == "" {
+		r.ParentTaskID = l.taskParents[r.TaskID]
+	}
 	res, err := l.db.Exec(`INSERT INTO execution_ledger
 		(ts, session_id, task_id, tool_id, command, exit_code, stdout_tail, err_head,
-		 duration_ms, status, stage_no, artifact_path, mode)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 duration_ms, status, stage_no, artifact_path, mode, parent_task_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		time.Now().UTC().Format(time.RFC3339), r.SessionID, r.TaskID, r.ToolID,
 		r.Command, r.ExitCode, lastLines(r.StdoutTail, 20), truncateRunes(r.ErrHead, 600),
-		r.DurationMs, r.Status, r.StageNo, r.ArtifactPath, r.Mode)
+		r.DurationMs, r.Status, r.StageNo, r.ArtifactPath, r.Mode, r.ParentTaskID)
 	if err != nil {
 		return 0, fmt.Errorf("ledger insert execution_ledger: %w", err)
 	}
@@ -237,6 +283,7 @@ type Execution struct {
 	Status       string
 	StageNo      int
 	ArtifactPath string
+	ParentTaskID string
 }
 
 // ListExecutions 按任务查执行回执（最新在前，最多 limit 行）。
@@ -245,7 +292,7 @@ func (l *Ledger) ListExecutions(taskID string, limit int) ([]Execution, error) {
 	defer l.mu.RUnlock()
 	rows, err := l.db.Query(`SELECT id, ts, session_id, task_id, tool_id, command,
 		exit_code, stdout_tail, err_head, duration_ms, status,
-		stage_no, artifact_path
+		stage_no, artifact_path, parent_task_id
 		FROM execution_ledger WHERE task_id = ? ORDER BY id DESC LIMIT ?`, taskID, limit)
 	if err != nil {
 		return nil, fmt.Errorf("ledger query execution_ledger: %w", err)
@@ -256,7 +303,7 @@ func (l *Ledger) ListExecutions(taskID string, limit int) ([]Execution, error) {
 		var e Execution
 		if err := rows.Scan(&e.ID, &e.TS, &e.SessionID, &e.TaskID, &e.ToolID,
 			&e.Command, &e.ExitCode, &e.StdoutTail, &e.ErrHead, &e.DurationMs,
-			&e.Status, &e.StageNo, &e.ArtifactPath); err != nil {
+			&e.Status, &e.StageNo, &e.ArtifactPath, &e.ParentTaskID); err != nil {
 			return nil, fmt.Errorf("ledger scan execution_ledger: %w", err)
 		}
 		out = append(out, e)
@@ -394,19 +441,23 @@ type ExpenseRecord struct {
 	CacheMissTokens  int64
 	CompletionTokens int64
 	CostCNYMilli     int64
+	ParentTaskID     string
 }
 
 // RecordExpense 写一行费用账。失败返回错误。
 func (l *Ledger) RecordExpense(r ExpenseRecord) (int64, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if r.ParentTaskID == "" {
+		r.ParentTaskID = l.taskParents[r.TaskID]
+	}
 	res, err := l.db.Exec(`INSERT INTO expense_ledger
 		(ts, session_id, task_id, model, prompt_tokens, cache_hit_tokens,
-		 cache_miss_tokens, completion_tokens, cost_cny_milli)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 cache_miss_tokens, completion_tokens, cost_cny_milli, parent_task_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		time.Now().UTC().Format(time.RFC3339), r.SessionID, r.TaskID, r.Model,
 		r.PromptTokens, r.CacheHitTokens, r.CacheMissTokens,
-		r.CompletionTokens, r.CostCNYMilli)
+		r.CompletionTokens, r.CostCNYMilli, r.ParentTaskID)
 	if err != nil {
 		return 0, fmt.Errorf("ledger insert expense_ledger: %w", err)
 	}
@@ -1239,7 +1290,7 @@ func (l *Ledger) ListExpenseByTask(taskID string, limit int) ([]ExpenseRecord, e
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	rows, err := l.db.Query(`SELECT session_id, task_id, model, prompt_tokens,
-		cache_hit_tokens, cache_miss_tokens, completion_tokens, cost_cny_milli
+		cache_hit_tokens, cache_miss_tokens, completion_tokens, cost_cny_milli, parent_task_id
 		FROM expense_ledger WHERE task_id = ? ORDER BY id DESC LIMIT ?`, taskID, limit)
 	if err != nil {
 		return nil, fmt.Errorf("ledger list expense by task: %w", err)
@@ -1250,7 +1301,7 @@ func (l *Ledger) ListExpenseByTask(taskID string, limit int) ([]ExpenseRecord, e
 		var r ExpenseRecord
 		if err := rows.Scan(&r.SessionID, &r.TaskID, &r.Model, &r.PromptTokens,
 			&r.CacheHitTokens, &r.CacheMissTokens, &r.CompletionTokens,
-			&r.CostCNYMilli); err != nil {
+			&r.CostCNYMilli, &r.ParentTaskID); err != nil {
 			return nil, fmt.Errorf("ledger scan expense by task: %w", err)
 		}
 		out = append(out, r)

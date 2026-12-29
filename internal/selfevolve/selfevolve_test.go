@@ -116,7 +116,7 @@ func testLoop(t *testing.T, reply string) (*Loop, *ledger.Ledger, *registry.Regi
 // ---- 阈值测试：2 次不提议、3 次提议 ----
 
 func TestReviewThreshold(t *testing.T) {
-	reply := `{"lessons":["入口路径要先验"],"proposals":[{"signature":"exec_fail:cap-ops-true","kind":"registry_entrypoint_fix","tool_id":"cap-ops-true","new_entry_point":"true","text":"把入口改为 true"}]}`
+	reply := `{"lessons":["入口路径要先验"],"proposals":[{"signature":"exec_fail:cap-ops-true","kind":"registry_entrypoint_fix","tool_id":"cap-ops-true","new_entry_point":"` + selfEvolveValidEntryPoint() + `","text":"把入口改为 true"}]}`
 	loop, led, _, _ := testLoop(t, reply)
 	date := beijingNow().Format("2006-01-02")
 
@@ -165,9 +165,9 @@ func TestReviewThreshold(t *testing.T) {
 
 func TestProposalWriteAndStatusFlow(t *testing.T) {
 	reply := `{"lessons":["修路要先验","宪法不能动"],"proposals":[
-{"signature":"exec_fail:cap-ops-true","kind":"registry_entrypoint_fix","tool_id":"cap-ops-true","new_entry_point":"true","text":"把入口改为 true"},
+{"signature":"exec_fail:cap-ops-true","kind":"registry_entrypoint_fix","tool_id":"cap-ops-true","new_entry_point":"` + selfEvolveValidEntryPoint() + `","text":"把入口改为 true"},
 {"signature":"probe_fail:cap-ops-true","kind":"constitution","text":"宪法加一条探针口径"},
-{"signature":"exec_fail:cap-ops-git","kind":"registry_entrypoint_fix","tool_id":"cap-ops-git","new_entry_point":"true","text":"低于阈值应被丢弃"},
+{"signature":"exec_fail:cap-ops-git","kind":"registry_entrypoint_fix","tool_id":"cap-ops-git","new_entry_point":"` + selfEvolveValidEntryPoint() + `","text":"低于阈值应被丢弃"},
 {"signature":"exec_fail:cap-ops-nope","kind":"registry_verified","tool_id":"cap-ops-nope","text":"不在信号里应被丢弃"}
 ]}`
 	loop, led, reg, dataDir := testLoop(t, reply)
@@ -211,11 +211,12 @@ func TestProposalWriteAndStatusFlow(t *testing.T) {
 		t.Error("低于阈值的提议不应入库")
 	}
 	// 自动应用只活在内存覆盖层：Entry() 返回新入口，磁盘文件未动。
-	if e, _ := reg.Entry("cap-ops-true"); e.EntryPoint != "true" {
-		t.Errorf("内存入口 = %q, want true", e.EntryPoint)
+	wantEP := selfEvolveValidEntryPoint()
+	if e, _ := reg.Entry("cap-ops-true"); e.EntryPoint != wantEP {
+		t.Errorf("内存入口 = %q, want %q", e.EntryPoint, wantEP)
 	}
-	if ov := reg.EntryPointOverrides(); ov["cap-ops-true"] != "true" {
-		t.Errorf("覆盖层 = %v, want cap-ops-true=true", ov)
+	if ov := reg.EntryPointOverrides(); ov["cap-ops-true"] != wantEP {
+		t.Errorf("覆盖层 = %v, want cap-ops-true=%s", ov, wantEP)
 	}
 	// 同一签名 7 天内去重：再跑一次，不产生新提议。
 	res2, err := loop.ReviewDaily(context.Background(), date)
@@ -334,6 +335,69 @@ func TestShadowDoesNotWrite(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dataDir, "selfevolve_rebuild_last")); err != nil {
 		t.Fatal("非影子模式未写重建标记")
+	}
+}
+
+// TestRunOnceWritesMarkersAndSkips 验证计划任务一次性入口：
+// 无窗口限制（任意时间都能跑）、成功后写 marker、重复触发当天跳过不双跑；
+// 影子模式只记「本应跑」、不写 marker 不写账本。
+func TestRunOnceWritesMarkersAndSkips(t *testing.T) {
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		loc = time.FixedZone("CST", 8*3600)
+	}
+	// 2026-11-22 是周日：自查 + 重建同一轮跑；时间故意留在窗口外（10:07）。
+	now := time.Date(2026, 11, 22, 10, 7, 0, 0, loc)
+
+	dataDir := t.TempDir()
+	led, err := ledger.Open(filepath.Join(dataDir, "ledger.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ledger.Close(led)
+	reg, err := registry.Load(miniRegistry(t))
+	if err != nil {
+		t.Fatalf("load mini registry: %v", err)
+	}
+	mem, err := memory.Open(filepath.Join(dataDir, "memory"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 影子模式：RunOnce 报 nil、不写任何 marker。
+	shadowLoop := New(led, reg, mem, dataDir, "test-session", nil, true)
+	if err := shadowLoop.RunOnce(context.Background(), now); err != nil {
+		t.Fatalf("shadow RunOnce: %v", err)
+	}
+	for _, m := range []string{"selfevolve_last", "selfevolve_rebuild_last"} {
+		if _, err := os.Stat(filepath.Join(dataDir, m)); err == nil {
+			t.Fatalf("影子模式写了标记文件 %s", m)
+		}
+	}
+
+	// 非影子模式：窗口外也执行，并写当天 marker。
+	realLoop := New(led, reg, mem, dataDir, "test-session", stubReview(t, led, `{"lessons":[],"proposals":[]}`), false)
+	if err := realLoop.RunOnce(context.Background(), now); err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	for _, m := range []string{"selfevolve_last", "selfevolve_rebuild_last"} {
+		b, err := os.ReadFile(filepath.Join(dataDir, m))
+		if err != nil {
+			t.Fatalf("marker %s not written: %v", m, err)
+		}
+		if got := strings.TrimSpace(string(b)); got != "2026-11-22" {
+			t.Fatalf("marker %s = %q, want 2026-11-22", m, got)
+		}
+	}
+
+	// 重复触发：marker 命中，跳过不双跑（账本行数不变）。
+	before := countLedgerRows(t, led)
+	if err := realLoop.RunOnce(context.Background(), now); err != nil {
+		t.Fatalf("second RunOnce: %v", err)
+	}
+	after := countLedgerRows(t, led)
+	if before != after {
+		t.Fatalf("重复触发双跑了：跑前 %+v，跑后 %+v", before, after)
 	}
 }
 

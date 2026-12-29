@@ -264,7 +264,8 @@ func hashFile(path string) (string, error) {
 // 用切词不用子串匹配，避免 keyboard.md 这类无辜文件被误伤。
 func neverCachePath(path string) bool {
 	lower := strings.ToLower(path)
-	for _, seg := range strings.Split(lower, "/") {
+	// 同时按 "/" 和 "\" 切段：Windows 路径（data\credentials\...）也要命中。
+	for _, seg := range strings.FieldsFunc(lower, func(r rune) bool { return r == '/' || r == '\\' }) {
 		if seg == "credentials" {
 			return true
 		}

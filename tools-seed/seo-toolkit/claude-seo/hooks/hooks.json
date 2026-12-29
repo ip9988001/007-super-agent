@@ -1,0 +1,21 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "/data/workspace/seo-toolkit/claude-seo/hooks/run-python-hook.js",
+              "/data/workspace/seo-toolkit/claude-seo/hooks/validate-schema.py",
+              "${tool_input.file_path}"
+            ],
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

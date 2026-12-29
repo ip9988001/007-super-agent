@@ -22,11 +22,12 @@ import (
 func miniRegistry(t *testing.T) *registry.Registry {
 	t.Helper()
 	dst := t.TempDir()
+	// entry_point 走平台 helper：Unix 用 echo/true/false；Windows 用 cmd /c 等价命令。
 	entries := []struct{ id, ep, contract string }{
-		{"test-echo", "echo", "exit 0"},
-		{"test-true", "true", "exit 0"},
-		{"test-false", "false", "exit 1"},
-		{"cap-ops-echo", "echo", "exit 0"},
+		{"test-echo", toolEchoEP(), "exit 0"},
+		{"test-true", toolTrueEP(), "exit 0"},
+		{"test-false", toolFalseEP(), "exit 1"},
+		{"cap-ops-echo", toolEchoEP(), "exit 0"},
 	}
 	var ents strings.Builder
 	ents.WriteString(`{"version":"v1.1-test","generated":"2026-11-18","total":4,"categories":[{"id":"fetch","name":"Fetch","description":"Fetch tools for tests."},{"id":"code","name":"Code","description":"Code tools for tests."},{"id":"seo","name":"SEO","description":"SEO tools for tests."},{"id":"design","name":"Design","description":"Design tools for tests."},{"id":"security","name":"Security","description":"Security tools for tests."},{"id":"runtime","name":"Runtime","description":"Runtime tools for tests."},{"id":"media","name":"Media","description":"Media tools for tests."},{"id":"ops","name":"Operations","description":"Operations tools for tests. Use this category for shell commands and test tools."},{"id":"memory","name":"Memory","description":"Memory tools for tests."}],"subcategories":[{"category":"ops","id":"shell","description":"Shell commands and test tools. Use echo and true/false here."}],"entries":[`)

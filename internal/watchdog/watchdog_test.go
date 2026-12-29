@@ -428,8 +428,71 @@ func TestBackupLedger(t *testing.T) {
 		t.Fatalf("backup ledger rows = %+v, err = %v, want one success", rows, err)
 	}
 	// 同一天重复跑：覆盖旧文件，不报错。
+	// Windows 不允许删除仍被打开的文件：先关掉只读连接（defer 里再关一次无害）。
+	_ = db.Close()
 	if _, err := w.BackupLedger(dir); err != nil {
 		t.Fatalf("second BackupLedger same day: %v", err)
+	}
+}
+
+// TestBackupLedgerOnce 是计划任务入口：备份成功并写 backup_last 当天标记；
+// ctx 已取消时直接报错不备份。
+func TestBackupLedgerOnce(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "ledger.db")
+	l, err := ledger.Open(dbPath)
+	if err != nil {
+		t.Fatalf("ledger.Open: %v", err)
+	}
+	defer ledger.Close(l)
+	if _, err := l.RecordExecution(ledger.ExecutionRecord{
+		SessionID: "s1", TaskID: "t1", ToolID: "tool-a",
+		Command: "echo hi", ExitCode: 0, Status: "success",
+	}); err != nil {
+		t.Fatalf("record: %v", err)
+	}
+	w := New(l, dbPath, nil)
+	path, err := w.BackupLedgerOnce(context.Background(), dir)
+	if err != nil {
+		t.Fatalf("BackupLedgerOnce: %v", err)
+	}
+	today := beijingNow().Format("2006-01-02")
+	if want := filepath.Join(dir, "backups", backupFileName(today)); path != want {
+		t.Fatalf("backup path = %s, want %s", path, want)
+	}
+	marker, err := os.ReadFile(backupMarkerFile(dir))
+	if err != nil {
+		t.Fatalf("backup marker not written: %v", err)
+	}
+	if got := strings.TrimSpace(string(marker)); got != today {
+		t.Fatalf("backup marker = %q, want %q", got, today)
+	}
+	// 取消的 ctx：不备份、不覆盖标记。
+	if err := os.Remove(backupMarkerFile(dir)); err != nil {
+		t.Fatalf("remove marker: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := w.BackupLedgerOnce(ctx, dir); err == nil {
+		t.Fatal("expected error for canceled ctx")
+	}
+	if _, err := os.Stat(backupMarkerFile(dir)); err == nil {
+		t.Fatal("canceled BackupLedgerOnce wrote marker")
+	}
+}
+
+// TestMarkRefineDone 验证 refine-run 的当天标记内容（北京时间日期）。
+func TestMarkRefineDone(t *testing.T) {
+	dir := t.TempDir()
+	if err := MarkRefineDone(dir); err != nil {
+		t.Fatalf("MarkRefineDone: %v", err)
+	}
+	b, err := os.ReadFile(refineMarkerFile(dir))
+	if err != nil {
+		t.Fatalf("refine marker not written: %v", err)
+	}
+	if got, want := strings.TrimSpace(string(b)), beijingNow().Format("2006-01-02"); got != want {
+		t.Fatalf("refine marker = %q, want %q", got, want)
 	}
 }
 

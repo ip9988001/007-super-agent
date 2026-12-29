@@ -841,6 +841,9 @@ func ProbeEntry(e Entry) error {
 		return nil
 	case "service":
 		first := strings.Fields(ep)[0]
+		// 平台差异：Windows 上相对脚本路径按仓库根解析（服务 cwd 不是仓库根），
+		// Unix 上原样返回。
+		first = resolveServiceEntryPath(first)
 		info, err := os.Stat(first)
 		if err != nil {
 			return fmt.Errorf("registry probe: 脚本 %q 不存在: %v", first, err)
@@ -848,27 +851,22 @@ func ProbeEntry(e Entry) error {
 		// 服务条目是直接跑的脚本：文件必须可执行，否则执行器 exec 会报
 		// 权限错误。2026-11-18 核查：totp.js/link-selftest.cjs 只查在位
 		// 就放过，实际跑不起来——在位不够，还得能跑。
-		if info.Mode()&0111 == 0 {
+		if !executableFile(info, first) {
 			return fmt.Errorf("registry probe: 脚本 %q 不可执行（缺 +x）", first)
 		}
-		return nil
+		// 平台差异：Windows 上脚本入口还要确认解释器（Git Bash/python/node）可用；
+		// Unix 上 probeInterpreter 是 no-op。
+		return probeInterpreter(first)
 	default: // cli 与未知类型
 		if strings.HasPrefix(ep, "python3 -c ") {
 			return probePythonImport(strings.TrimPrefix(ep, "python3 -c "))
 		}
 		first := strings.Fields(ep)[0]
-		if strings.Contains(first, "/") {
-			info, err := os.Stat(first)
-			if err != nil {
-				return fmt.Errorf("registry probe: entry_point %q 不存在: %v", first, err)
-			}
-			// 2026-12-04：存在不等于能跑。cli 的绝对路径必须是可执行文件，
-			// 否则执行器 exec 直接 permission denied——探针放过就是假 verified
-			// （cap-code-ghidra 之前 entry_point 写错、路径不存在也标了 verified）。
-			if info.IsDir() || info.Mode()&0111 == 0 {
-				return fmt.Errorf("registry probe: entry_point %q 不可执行（mode %s）", first, info.Mode())
-			}
-			return nil
+		if strings.ContainsAny(first, "/\\") {
+			// 平台差异集中在 probe_path_unix.go / probe_path_windows.go：
+			// Unix 查文件存在+可执行位；Windows 另做脚本扩展名/解释器检查与
+			// Linux 绝对路径 → Windows 命令名（LookPath）映射。
+			return probePathEntry(first)
 		}
 		if _, err := exec.LookPath(first); err != nil {
 			return fmt.Errorf("registry probe: 命令 %q 不在 PATH: %v", first, err)

@@ -35,8 +35,12 @@ const (
 	SessionMaxPrev = 5
 	// SessionStateBackups 是 state 写前备份最多留几份。
 	SessionStateBackups = 3
-	// SessionRoundTextRunes 是 history 里 task_text / reply 单项截断（2000 字）。
+	// SessionRoundTextRunes 是【模型上下文重放】里 task_text / reply 单项截断（2000 字）。
+	// 展示与落库不再使用它：Reply 全文落库；WebUI 会话详情在产物文件更长时优先读
+	// artifacts/<taskID>/reply.md 全文（兼容旧会话，老数据也能恢复完整展示）。
 	SessionRoundTextRunes = 2000
+	// SessionRoundTaskTextStoreRunes 是落库时 task_text 的上限（8000 字）；Reply 不截断。
+	SessionRoundTaskTextStoreRunes = 8000
 	// SessionReplayRounds 是 Run 开始重放最近几轮（与 B1 tailDigestFallback 的 6 轮对齐）。
 	SessionReplayRounds = 6
 )
@@ -54,14 +58,141 @@ type SessionPrev struct {
 type SessionState struct {
 	SessionID string `json:"session_id"`
 	// Title 是会话标题：首轮任务原话前 40 字（旧 state 文件缺这个字段=空）。
-	Title        string        `json:"title,omitempty"`
-	LastTokens   int64         `json:"last_tokens"`
-	CumTokens    int64         `json:"cum_tokens"`
-	Carryover    string        `json:"carryover"`
-	Turns        int           `json:"turns"`
-	LastAt       time.Time     `json:"last_at"`
+	Title      string    `json:"title,omitempty"`
+	LastTokens int64     `json:"last_tokens"`
+	CumTokens  int64     `json:"cum_tokens"`
+	Carryover  string    `json:"carryover"`
+	Turns      int       `json:"turns"`
+	LastAt     time.Time `json:"last_at"`
+	// LastViewedAt 是 WebUI 最近一次查看该会话的时间（阶段 19）：LastAt 晚于它
+	// 就是「有新消息未查看」（侧栏绿点）；查看后变白点。
+	LastViewedAt time.Time     `json:"last_viewed_at,omitempty"`
 	PrevSessions []SessionPrev `json:"prev_sessions"`
 	Rollovers    int           `json:"rollovers"`
+	// Workspace 是该会话所属的工作目录（阶段 14）：WebUI 左侧按工作区分组展示；
+	// 旧会话为空时用 SessionStore.DefaultWorkspace 兜底。
+	Workspace string `json:"workspace,omitempty"`
+	// —— 子智能体会话元数据（阶段 13；主会话为空）——
+	ParentTaskID    string `json:"parent_task_id,omitempty"`
+	RootTaskID      string `json:"root_task_id,omitempty"`
+	Origin          string `json:"origin,omitempty"` // "subagent" 表示子智能体会话
+	SubagentMode    string `json:"mode,omitempty"`   // continuable
+	Label           string `json:"label,omitempty"`
+	DelegationDepth int    `json:"delegation_depth,omitempty"`
+}
+
+// SessionMeta 是子智能体会话的元数据（写入 SessionState，供 /sessions 展示）。
+type SessionMeta struct {
+	ParentTaskID    string
+	RootTaskID      string
+	Origin          string
+	Mode            string
+	Label           string
+	DelegationDepth int
+	Workspace       string
+}
+
+// SetSessionWorkspace 记录一条会话所属的工作目录（同一工作区多次任务只写一次）。
+// 用于 WebUI 左侧按工作区分组；空 key/空 workspace 直接返回 nil。
+func (s *SessionStore) SetSessionWorkspace(key, workspace string) error {
+	key = strings.TrimSpace(key)
+	workspace = strings.TrimSpace(workspace)
+	if key == "" || workspace == "" {
+		return nil
+	}
+	if err := s.backupStateFile(); err != nil {
+		log.Printf("session: state 备份失败（继续写工作区）: %v", err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.state[key]
+	if !ok || st == nil {
+		st = &SessionState{SessionID: NewSessionID(), LastAt: time.Now().UTC()}
+		s.state[key] = st
+	}
+	if st.Workspace == workspace {
+		return nil
+	}
+	st.Workspace = workspace
+	return s.saveLocked()
+}
+
+// MarkRunning 增减会话的活跃任务计数（+1 任务开始，-1 任务结束）；计数归零自动清理。
+// 这是运行态标记，不写盘；服务重启后未结束的任务不会留蓝点。
+func (s *SessionStore) MarkRunning(key string, delta int) {
+	key = strings.TrimSpace(key)
+	if key == "" || delta == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.running == nil {
+		s.running = map[string]int{}
+	}
+	n := s.running[key] + delta
+	if n <= 0 {
+		delete(s.running, key)
+		return
+	}
+	s.running[key] = n
+}
+
+// MarkRead 把会话标记为已查看（WebUI 打开/查看会话时 POST /sessions/<key>/read 调用）：
+// 记录 LastViewedAt ≥ LastAt，侧栏绿点变白点。会话不存在返回错误。
+func (s *SessionStore) MarkRead(key string) error {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return fmt.Errorf("session: 空 key")
+	}
+	if err := s.backupStateFile(); err != nil {
+		log.Printf("session: state 备份失败（继续写已读）: %v", err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.state[key]
+	if !ok || st == nil {
+		return fmt.Errorf("session: 会话不存在: %s", key)
+	}
+	now := time.Now().UTC()
+	if st.LastAt.After(now) {
+		now = st.LastAt
+	}
+	if !st.LastViewedAt.Equal(now) {
+		st.LastViewedAt = now
+		if err := s.saveLocked(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SetSessionMeta 写入/更新一条会话的元数据（不存在则自动建一条 state）。
+// 用于子智能体创建时把 parent/origin/mode/label 挂到它的会话上，
+// 后续该会话的 RecordRound 只更新计数，不会清掉这些字段。
+func (s *SessionStore) SetSessionMeta(key string, meta SessionMeta) error {
+	if key == "" {
+		return fmt.Errorf("session: 空 key，拒绝写元数据")
+	}
+	if err := s.backupStateFile(); err != nil {
+		log.Printf("session: state 备份失败（继续写元数据）: %v", err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.state[key]
+	if !ok || st == nil {
+		st = &SessionState{SessionID: NewSessionID(), LastAt: time.Now().UTC()}
+		s.state[key] = st
+	}
+	st.ParentTaskID = meta.ParentTaskID
+	st.RootTaskID = meta.RootTaskID
+	st.Origin = meta.Origin
+	st.SubagentMode = meta.Mode
+	st.Label = meta.Label
+	st.DelegationDepth = meta.DelegationDepth
+	if strings.TrimSpace(meta.Workspace) != "" {
+		st.Workspace = strings.TrimSpace(meta.Workspace)
+	}
+	return s.saveLocked()
 }
 
 // SessionRound 是历史文件里的一行（一轮任务）。
@@ -110,13 +241,19 @@ type SessionStore struct {
 	keyLocks map[string]*sync.Mutex
 	// Ledger 可选：注入后 SessionDetail 会给每轮补上模型费用（厘）。
 	Ledger *ledger.Ledger
+	// DefaultWorkspace 是旧会话（state 里没有 workspace 字段）的兜底工作目录；
+	// 由 main 启动时从 WORKSPACE_DIR 注入。只影响展示分组，不影响执行。
+	DefaultWorkspace string
+	// running 是内存里的活跃任务计数（sessionKey → 正在跑的任务数）：>0 时
+	// /sessions 给会话标 running（WebUI 蓝点）。不持久化，进程重启即清零。
+	running map[string]int
 }
 
 // NewSessionStore 建一个会话存取：启动时读盘。
 // state 文件不存在是正常（第一次跑），当空表；
 // 读失败/损坏记日志告警，并把坏文件挪到一边留证，不静默重建。
 func NewSessionStore(dataDir string) *SessionStore {
-	s := &SessionStore{dir: dataDir, state: map[string]*SessionState{}, keyLocks: map[string]*sync.Mutex{}}
+	s := &SessionStore{dir: dataDir, state: map[string]*SessionState{}, keyLocks: map[string]*sync.Mutex{}, running: map[string]int{}}
 	if err := s.load(); err != nil {
 		log.Printf("session: state 文件读失败，当空表跑: %v", err)
 	}
@@ -341,11 +478,10 @@ func (s *SessionStore) RecordRound(key string, r SessionRound) error {
 		return fmt.Errorf("session: 空 key，拒绝写回")
 	}
 	if r.TaskText != "" {
-		r.TaskText = truncateRunes(r.TaskText, SessionRoundTextRunes)
+		r.TaskText = truncateRunes(r.TaskText, SessionRoundTaskTextStoreRunes)
 	}
-	if r.Reply != "" {
-		r.Reply = truncateRunes(r.Reply, SessionRoundTextRunes)
-	}
+	// 阶段 23：Reply 全文落库，不再按 2000 字截断（WebUI 展示完整；
+	// 喂给模型的上下文由 FormatRounds 单独按 SessionRoundTextRunes 截断）。
 	if r.TS.IsZero() {
 		r.TS = time.Now().UTC()
 	}
@@ -535,6 +671,15 @@ func (s *SessionStore) pruneStateBackupsLocked() error {
 }
 
 // FormatRounds 把最近几轮拼成接续上下文（供 Run 拼进 A2 区或 history）。
+// contextTextForModel 把单轮文本截到模型上下文预算；被截断时注明“完整内容见产物”，
+// 避免模型误以为后续内容没有生成（阶段 23 与展示/落库解耦）。
+func contextTextForModel(s string, limit int) string {
+	if limit <= 0 || len([]rune(s)) <= limit {
+		return s
+	}
+	return truncateRunes(s, limit) + fmt.Sprintf("\n…（上下文仅保留前 %d 字，完整内容见该轮产物）", limit)
+}
+
 func FormatRounds(rounds []SessionRound) string {
 	if len(rounds) == 0 {
 		return ""
@@ -543,7 +688,9 @@ func FormatRounds(rounds []SessionRound) string {
 	b.WriteString("【本会话最近几轮】\n")
 	for i, r := range rounds {
 		fmt.Fprintf(&b, "第 %d 轮 %s（%s，%d+%d token）：任务：%s\n回复：%s\n",
-			i+1, r.TS.Format("2006-01-02 15:04"), r.TaskID, r.TokensIn, r.TokensOut, r.TaskText, r.Reply)
+			i+1, r.TS.Format("2006-01-02 15:04"), r.TaskID, r.TokensIn, r.TokensOut,
+			contextTextForModel(r.TaskText, SessionRoundTextRunes),
+			contextTextForModel(r.Reply, SessionRoundTextRunes))
 	}
 	return b.String()
 }

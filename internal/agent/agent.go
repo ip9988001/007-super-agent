@@ -32,6 +32,7 @@ import (
 	"007-super-agent/internal/memory"
 	"007-super-agent/internal/prompt"
 	"007-super-agent/internal/registry"
+	"007-super-agent/internal/sysenv"
 	"007-super-agent/internal/triage"
 )
 
@@ -95,6 +96,42 @@ type Agent struct {
 	FileCache         *FileCache             // 跨任务读缓存：nil 时关闭（测试默认关闭）
 	Sessions          *SessionStore          // 跨任务会话存取：nil 时关闭（测试默认关闭）
 	Mode              string                 // 运行档位：unrestricted（默认，全功能）/ safe（普通）
+
+	// —— 子智能体扩展（阶段 13）：以下字段零值即旧行为 ——
+	// ParentTaskID 是子智能体任务的父任务号：写进执行账本，并用于子→父消息。
+	ParentTaskID string
+	// WorkDirOverride 是子智能体独立工作目录（空 = DataDir/workspace/<taskID>）。
+	WorkDirOverride string
+	// ExecDir 是工具/命令执行 cwd（空 = 沿用 executor 默认工作区，不改变旧行为）。
+	ExecDir string
+	// ExtraPrompt 追加到冻结提示词末尾的运行时上下文（如 subagent:delegation）。
+	ExtraPrompt string
+	// ToolDocs 追加到冻结提示词的内置工具说明（subagent 四件套等）。
+	ToolDocs string
+	// DelegationHint 为真时追加「可并行创建子智能体」提示（continuable 语义）。
+	DelegationHint bool
+	// IsBuiltinTool 判断工具名是否由 ToolHandler 进程内处理（用于提前发 tool_call 事件）。
+	IsBuiltinTool func(toolID string) bool
+	// ToolHandler 是进程内内置工具分发（subagent/send_message/interrupt_agent/list_agents）；
+	// 返回 handled=false 时按原有 registry 工具路径继续。
+	ToolHandler func(ctx context.Context, taskID, toolID string, inputs []string) (output string, exitCode int, handled bool)
+	// TakeSteer 在每个步边界取走发往该任务的 steer 消息（子智能体运行中收消息 / 主任务收结算通知）。
+	TakeSteer func(taskID string) []string
+	// OnToolEvent 是工具调用/结果的旁路回调（协作群聊实时卡片用；nil 时零开销）。
+	OnToolEvent func(AgentToolEvent)
+}
+
+// AgentToolEvent 是工具调用/结果旁路事件（协作群聊 tool_call / tool_result 卡片）。
+type AgentToolEvent struct {
+	TaskID     string
+	Iter       int
+	Kind       string // tool_call | tool_result
+	ToolID     string
+	Command    string
+	ExitCode   int
+	Status     string
+	Output     string
+	DurationMs int64
 }
 
 // Action 是模型每轮的决定：调一个工具，或直接交活。
@@ -177,6 +214,11 @@ func parseAction(reply string) (Action, error) {
 	if err := json.Unmarshal([]byte(extractJSON(reply)), &a); err != nil {
 		return a, fmt.Errorf("agent: 决定非法 JSON: %w", err)
 	}
+	// 007 自有命名空间大小写不敏感：action / tool_id / category / subcategory 统一规范化。
+	a.Action = sysenv.NormalizeToolName(a.Action)
+	a.ToolID = sysenv.NormalizeToolName(a.ToolID)
+	a.Category = sysenv.NormalizeToolName(a.Category)
+	a.Subcategory = sysenv.NormalizeToolName(a.Subcategory)
 	if a.Action != "tool" && a.Action != "answer" && a.Action != "expand" {
 		return a, fmt.Errorf("agent: 未知 action %q", a.Action)
 	}
@@ -1169,6 +1211,19 @@ func (a *Agent) emitStep(e StepEvent) {
 	a.OnStep(e)
 }
 
+// emitTool 调用 OnToolEvent；nil 时零开销，panic 只记日志（不连累任务）。
+func (a *Agent) emitTool(e AgentToolEvent) {
+	if a.OnToolEvent == nil {
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("agent ontool panic task=%s: %v", e.TaskID, r)
+		}
+	}()
+	a.OnToolEvent(e)
+}
+
 func (a *Agent) Run(ctx context.Context, taskID, taskText, memSummary, sessionKey string) (res *RunResult, err error) {
 	maxIter := a.MaxIter
 	if maxIter <= 0 {
@@ -1205,6 +1260,16 @@ func (a *Agent) Run(ctx context.Context, taskID, taskText, memSummary, sessionKe
 		if body := prompt.Get("23_execute_body"); body != "" {
 			base += "\n\n" + body
 		}
+	}
+	// 子智能体 / 内置工具扩展：追加运行时上下文与工具说明（零值不改变旧提示词）。
+	if a.ExtraPrompt != "" {
+		base += "\n\n" + a.ExtraPrompt
+	}
+	if a.ToolDocs != "" {
+		base += "\n\n" + a.ToolDocs
+	}
+	if a.DelegationHint {
+		base += "\n\n" + prompt.ContinuableDelegationHint
 	}
 	frozen := prompt.WrapFrozen(a.Mode, prompt.KindExecute, base)
 	history := []stepRecord{}
@@ -1328,6 +1393,12 @@ func (a *Agent) Run(ctx context.Context, taskID, taskText, memSummary, sessionKe
 	pendingListing := ""
 	for iter := 1; iter <= maxIter; iter++ {
 
+		// 子智能体中断 / 取消：在每个步边界检查 ctx；被取消就停在当前轮，
+		// 不写交付（inbox 由上层保留，父智能体之后仍可 send_message 续聊）。
+		if ctx.Err() != nil {
+			log.Printf("agent task=%s iter=%d ctx canceled, stop current turn", taskID, iter)
+			return &RunResult{ReplyDraft: "", Status: "aborted", CompletedSteps: completed}, nil
+		}
 		// 任务总时长看门狗：工具/模型调用即使各自超时，也不允许整条任务无限拖。
 		if time.Since(runStartedAt) > taskTimeBudget() {
 			log.Printf("agent task=%s 任务总时长超预算，强制收口", taskID)
@@ -1376,6 +1447,19 @@ func (a *Agent) Run(ctx context.Context, taskID, taskText, memSummary, sessionKe
 			tail = firstDispatchNote + "\n" + tail
 			needDispatchNote = false
 		}
+		// 实时消息（steer）：子智能体运行中收到的 send_message 在步边界注入本轮。
+		if a.TakeSteer != nil {
+			if msgs := a.TakeSteer(taskID); len(msgs) > 0 {
+				var sb strings.Builder
+				sb.WriteString("【新消息（实时送达，来自其他智能体）】\n")
+				for _, m := range msgs {
+					sb.WriteString(m)
+					sb.WriteString("\n")
+				}
+				sb.WriteString("\n")
+				tail = sb.String() + tail
+			}
+		}
 		pendingListing = "" // 列表只展示一次：本轮看过后就清掉，不再进下一轮
 		reply, tokensIn, tokensOut, err := a.callRound(taskID, frozen, carryover, tail, prefill)
 		taskTokensIn += tokensIn
@@ -1385,6 +1469,10 @@ func (a *Agent) Run(ctx context.Context, taskID, taskText, memSummary, sessionKe
 		}
 		if tokensIn > peakMax {
 			peakMax = tokensIn
+		}
+		if ctx.Err() != nil {
+			log.Printf("agent task=%s iter=%d ctx canceled after model call, stop current turn", taskID, iter)
+			return &RunResult{ReplyDraft: "", Status: "aborted", CompletedSteps: completed}, nil
 		}
 		if err != nil {
 			err = fmt.Errorf("agent: 第 %d 轮模型调用失败: %w", iter, err)
@@ -1622,6 +1710,38 @@ func (a *Agent) Run(ctx context.Context, taskID, taskText, memSummary, sessionKe
 			pendingListing = listing // 完整列表只在下一轮展示一次，之后只留摘要
 			continue
 		}
+		// 进程内内置工具（subagent / send_message / interrupt_agent / list_agents）：
+		// 不经 registry 与外部进程，由上层 ToolHandler 直接处理。
+		if a.ToolHandler != nil && (a.IsBuiltinTool == nil || a.IsBuiltinTool(act.ToolID)) {
+			cmdText := truncateRunes(strings.Join(act.Inputs, " "), 120)
+			if a.IsBuiltinTool != nil && a.IsBuiltinTool(act.ToolID) {
+				a.emitTool(AgentToolEvent{TaskID: taskID, Iter: iter, Kind: "tool_call", ToolID: act.ToolID, Command: cmdText})
+			}
+			out, exitCode, handled := a.ToolHandler(ctx, taskID, act.ToolID, act.Inputs)
+			if handled {
+				status := "success"
+				if exitCode != 0 {
+					status = "failure"
+				}
+				if out == "" && exitCode == 0 {
+					out = "（无输出）"
+				}
+				if exitCode == 0 && strings.TrimSpace(out) != "" {
+					completed++
+				} else {
+					// 子智能体工具失败也算一步，不增加 completed。
+					status = "failure"
+					if exitCode == 0 {
+						exitCode = 1
+					}
+				}
+				history = append(history, stepRecord{ToolID: act.ToolID, Inputs: act.Inputs, ExitCode: exitCode, Status: status, Output: truncateRunes(out, 1500)})
+				a.emitTool(AgentToolEvent{TaskID: taskID, Iter: iter, Kind: "tool_result", ToolID: act.ToolID, Command: cmdText, ExitCode: exitCode, Status: status, Output: truncateRunes(out, 1200)})
+				a.emitStep(StepEvent{TaskID: taskID, Iter: iter, ToolID: act.ToolID, ExitCode: exitCode, Command: cmdText, Status: status, Output: truncateRunes(out, 200)})
+				log.Printf("agent task=%s iter=%d builtin %s exit=%d status=%s", taskID, iter, act.ToolID, exitCode, status)
+				continue
+			}
+		}
 		// 调工具：先过代码层可调用性，再拼参数，再执行。
 		if _, _, err := triage.ResolveTool(a.Reg, act.ToolID); err != nil {
 			log.Printf("agent task=%s iter=%d resolve %s: %v", taskID, iter, act.ToolID, err)
@@ -1656,10 +1776,14 @@ func (a *Agent) Run(ctx context.Context, taskID, taskText, memSummary, sessionKe
 				}
 			}
 		}
+		toolStart := time.Now()
 		if !cacheHit {
+			toolCmd := truncateRunes(strings.Join(act.Inputs, " "), 120)
+			a.emitTool(AgentToolEvent{TaskID: taskID, Iter: iter, Kind: "tool_call", ToolID: act.ToolID, Command: toolCmd})
 			r, h, err := a.Ex.Run(executor.RunRequest{
 				TaskID: taskID, SessionID: a.SessionID, ToolID: act.ToolID,
 				Argv: argv, Timeout: executor.MaxTimeout,
+				Dir: a.ExecDir, ParentTaskID: a.ParentTaskID,
 			})
 			if err != nil {
 				log.Printf("agent task=%s iter=%d run %s: %v", taskID, iter, act.ToolID, err)
@@ -1670,6 +1794,7 @@ func (a *Agent) Run(ctx context.Context, taskID, taskText, memSummary, sessionKe
 				}
 				history = append(history, stepRecord{ToolID: act.ToolID, Inputs: act.Inputs, ExitCode: -1, Status: "run_error", Output: "执行失败：" + err.Error()})
 				a.emitStep(StepEvent{TaskID: taskID, Iter: iter, ToolID: act.ToolID, ExitCode: -1, Command: truncateRunes(strings.Join(act.Inputs, " "), 80), Status: "run_error"})
+				a.emitTool(AgentToolEvent{TaskID: taskID, Iter: iter, Kind: "tool_result", ToolID: act.ToolID, Command: toolCmd, ExitCode: -1, Status: "run_error", Output: err.Error(), DurationMs: time.Since(toolStart).Milliseconds()})
 				continue
 			}
 			if h != nil {
@@ -1751,6 +1876,12 @@ func (a *Agent) Run(ctx context.Context, taskID, taskText, memSummary, sessionKe
 			Command: truncateRunes(strings.Join(act.Inputs, " "), 80),
 			Status:  status, Output: truncateRunes(out, 200),
 		})
+		a.emitTool(AgentToolEvent{
+			TaskID: taskID, Iter: iter, Kind: "tool_result", ToolID: act.ToolID,
+			Command: truncateRunes(strings.Join(act.Inputs, " "), 120),
+			ExitCode: res.ExitCode, Status: status, Output: truncateRunes(out, 1200),
+			DurationMs: time.Since(toolStart).Milliseconds(),
+		})
 		// 不命中且执行成功：把这次读的输出写进跨任务缓存，供以后任务命中。
 		// 失败、无输出、超 24KB、凭证路径都不进缓存（Store 里再拦一道）。
 		if !cacheHit && cachePath != "" && a.FileCache != nil && res.Status == "success" && !noOutput {
@@ -1789,7 +1920,11 @@ func (a *Agent) Run(ctx context.Context, taskID, taskText, memSummary, sessionKe
 }
 
 // WorkDir 返回任务的工作目录（与规划器旧口径一致）。
+// 子智能体创建独立 Agent 时用 WorkDirOverride 指向自己的子工作区。
 func (a *Agent) WorkDir(taskID string) string {
+	if d := strings.TrimSpace(a.WorkDirOverride); d != "" {
+		return d
+	}
 	return filepath.Join(a.DataDir, "workspace", taskID)
 }
 

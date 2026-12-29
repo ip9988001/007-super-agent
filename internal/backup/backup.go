@@ -475,17 +475,19 @@ func (r *Runner) hasUpstream(ctx context.Context, repoDir string) bool {
 
 // writeAskpass 写一个临时 GIT_ASKPASS 脚本：脚本只 echo 环境变量，
 // 本身不含 Token 值；用后即删。返回脚本路径。
+// 平台差异（Unix .sh 可执行脚本 / Windows .cmd 批处理）见
+// askpass_unix.go、askpass_windows.go。
 func writeAskpass() (string, error) {
-	f, err := os.CreateTemp("", "sa007-askpass-*.sh")
+	f, err := os.CreateTemp("", askpassTempPattern())
 	if err != nil {
 		return "", fmt.Errorf("建临时 askpass 脚本失败: %w", err)
 	}
 	defer f.Close()
-	if _, err := f.WriteString("#!/bin/sh\nprintf '%s\\n' \"$SUPER_AGENT_GIT_TOKEN\"\n"); err != nil {
+	if _, err := f.WriteString(askpassScriptBody()); err != nil {
 		_ = os.Remove(f.Name())
 		return "", fmt.Errorf("写临时 askpass 脚本失败: %w", err)
 	}
-	if err := os.Chmod(f.Name(), 0o700); err != nil {
+	if err := os.Chmod(f.Name(), askpassFileMode()); err != nil {
 		_ = os.Remove(f.Name())
 		return "", fmt.Errorf("chmod 临时 askpass 脚本失败: %w", err)
 	}

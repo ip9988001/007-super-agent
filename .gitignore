@@ -1,21 +1,32 @@
-# Binaries and build artifacts
-/super-agent
-/super-agent-007
-*.exe
-*.out
-*.test
-
-# Local runtime data, ledgers, and secrets (never commit)
-/data/*.db
-/data/*.db-shm
-/data/*.db-wal
+# 明文提示词资产：只用于构建时 seal，绝不入库
+scripts/prompts/
+# 生成的密文由 seal 产出，需入库（保证可重现构建）
+!internal/prompt/assets_gen.go
+# 本地临时
+/tmp/
+/dl/
+/dist/
+*.tgz
+# 本地敏感/运行期数据（绝不入库）
 .env
-*.key
-*.pem
-
-# Private-only dirs (never commit to public repo)
-credentials/
-secrets/
+.env.*
+!.env.example
+data/
 memories/
-tools-seed/
-pilot-summaries/
+secrets/
+credentials/
+*.db*
+*.sqlite
+*.sqlite3
+*.pem
+*.key
+*.p12
+*.pfx
+.codegraph/
+bin/
+.smoke-data/
+*.bak-*
+*.exe
+# 环境快照：每台机器自己生成（save-env-snapshot.ps1），不入库；仓库只保留模板
+install/env-snapshot.json
+env-snapshot.json

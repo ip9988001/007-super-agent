@@ -1,0 +1,16 @@
+# skill-forge
+
+## 一句话
+Create and register new tools via blueprint, smoke test, and registry onboarding.
+
+## 何时用
+需要自造新工具并完成冒烟实测、登记入册时使用
+
+## 怎么调
+入口：`SKILL.md: steel-will-forge`
+
+## 来源
+锻造注册（蓝图 ，风险 ）。
+
+## 验收
+退出码 0 为成功；失败返回 code 与 stderr 头 600 字。

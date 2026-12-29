@@ -5,6 +5,19 @@
 //
 // 密钥派生：sha256(PROMPT_KEY + "007-prompt-v1")
 // 每条资产独立随机 IV，AES-256-GCM。
+//
+// 运行时 PROMPT_KEY 的来源（1b）：
+//   - 源码构建：运行时读环境变量 PROMPT_KEY（.env 由 config.ApplyEnvFile 注入进程环境）；
+//   - Release 构建：CI 用链接器把同一个 PROMPT_KEY 注入包级变量 builtinPromptKey，
+//     环境变量为空时由它兜底，用户安装后无需再配置 PROMPT_KEY：
+//
+//     go build -ldflags "-s -w -X 007-super-agent/internal/prompt.builtinPromptKey=<PROMPT_KEY>" ./cmd/super-agent
+//
+//     在 GitHub Actions 中：-ldflags "-s -w -X 007-super-agent/internal/prompt.builtinPromptKey=$env:PROMPT_KEY"，
+//     其中 $env:PROMPT_KEY 来自仓库 Secret（secrets.PROMPT_KEY），不要 echo、不要落盘。
+//
+// 两种方式用的是同一把 key：重封资产（改了 scripts/prompts/*.txt）后必须同步更换 Secret
+// 并重新发布，否则旧 exe 内置的 key 解不开新密文。
 package main
 
 import (

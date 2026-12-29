@@ -28,10 +28,10 @@ const BackupRetentionDays = 7
 
 // BackupWindowStartMin 是每日备份窗口（北京时间 03:30–03:45）。
 const (
-	BackupWindowHour      = 3
-	BackupWindowStartMin  = 30
-	BackupWindowEndMin    = 45
-	BackupCheckInterval   = 60 * time.Second
+	BackupWindowHour     = 3
+	BackupWindowStartMin = 30
+	BackupWindowEndMin   = 45
+	BackupCheckInterval  = 60 * time.Second
 )
 
 // backupFileName 是某天的备份文件名。
@@ -63,6 +63,23 @@ func (w *Watchdog) BackupLedger(dataDir string) (string, error) {
 	pruned := w.pruneBackups(dir, date)
 	w.recordBackup(date, path, 0, fmt.Sprintf("pruned=%d", pruned))
 	log.Printf("backup ledger: %s (pruned %d old)", path, pruned)
+	return path, nil
+}
+
+// BackupLedgerOnce 是计划任务（super-agent ledger-backup）用的一次性账本备份：
+// 跑一次 BackupLedger，成功后写「当天已备份」标记（与 BackupLoop 同口径，
+// 内容为北京时间日期），返回备份文件路径。ctx 已取消时直接报错不备份。
+func (w *Watchdog) BackupLedgerOnce(ctx context.Context, dataDir string) (string, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	path, err := w.BackupLedger(dataDir)
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(backupMarkerFile(dataDir), []byte(beijingNow().Format("2006-01-02")+"\n"), 0o600); err != nil {
+		return path, fmt.Errorf("watchdog backup: 写标记文件失败: %w", err)
+	}
 	return path, nil
 }
 
@@ -134,12 +151,12 @@ func (w *Watchdog) recordBackup(date, path string, exitCode int, note string) {
 		size = st.Size()
 	}
 	_, err := w.led.RecordExecution(ledger.ExecutionRecord{
-		SessionID: "watchdog",
-		TaskID:    "backup-" + date,
-		ToolID:    "backup-ledger",
-		Command:   "backup ledger.db",
-		ExitCode:  exitCode,
-		Status:    status,
+		SessionID:  "watchdog",
+		TaskID:     "backup-" + date,
+		ToolID:     "backup-ledger",
+		Command:    "backup ledger.db",
+		ExitCode:   exitCode,
+		Status:     status,
 		StdoutTail: fmt.Sprintf("path=%s size=%d", path, size),
 		ErrHead:    note,
 	})

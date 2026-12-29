@@ -2,8 +2,10 @@ package gateway
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -16,6 +18,13 @@ func (fakeSessions) ListSessions() any {
 func (fakeSessions) Rename(key, title string) error { return nil }
 
 func (fakeSessions) Delete(key string) error { return nil }
+
+func (fakeSessions) MarkRead(key string) error {
+	if key != "k1" {
+		return fmt.Errorf("session: 会话不存在: %s", key)
+	}
+	return nil
+}
 
 func (fakeSessions) SessionDetail(key string, n int) any {
 	if key != "k1" {
@@ -63,5 +72,17 @@ func TestSessionsRoutes(t *testing.T) {
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/sessions/nope", nil))
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("不存在应 404，实际 %d", rec.Code)
+	}
+
+	// 标记已读：POST /sessions/k1/read → 200；不存在的会话 → 400
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/sessions/k1/read", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok":true`) {
+		t.Fatalf("标记已读应 200，实际 %d %s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/sessions/nope/read", nil))
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "会话不存在") {
+		t.Fatalf("不存在会话标记已读应 400，实际 %d %s", rec.Code, rec.Body.String())
 	}
 }

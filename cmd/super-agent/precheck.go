@@ -121,7 +121,7 @@ func (d *daemon) precheck(cmdText string) []string {
 			if f, ok := precheckPort(tok); ok {
 				add(f)
 			}
-		case strings.HasPrefix(tok, "/"), strings.HasPrefix(tok, "./"), strings.HasPrefix(tok, "~/"):
+		case looksLikePrecheckPath(tok):
 			if paths >= precheckMaxPaths {
 				continue
 			}
@@ -167,6 +167,15 @@ func (d *daemon) checkDataEntry(name string) (string, bool) {
 	return fmt.Sprintf("data/%s 存在（%d 字节）", name, fi.Size()), true
 }
 
+// looksLikePrecheckPath 判 token 像不像用户指的本地路径：Unix 的 "/"、"./"、"~/"
+// 开头，或平台绝对路径（Windows 的 C:\...、\\server\share）。
+func looksLikePrecheckPath(tok string) bool {
+	if strings.HasPrefix(tok, "/") || strings.HasPrefix(tok, "./") || strings.HasPrefix(tok, "~/") {
+		return true
+	}
+	return filepath.IsAbs(tok)
+}
+
 // precheckPath 查一个路径：存在就报类型与规模，绝对路径不存在也报一声。
 // 相对路径「不存在」不报——执行环节的工作目录未必是当前目录，报了就是假事实。
 func precheckPath(tok string) (string, bool) {
@@ -207,7 +216,7 @@ func precheckPath(tok string) (string, bool) {
 // pathWorthReporting 判「不存在的绝对路径值不值得报」：
 // 有两个以上层级、或带扩展名，才像用户指的实体文件；/tmp 这种单层目录不报。
 func pathWorthReporting(p string) bool {
-	if strings.Count(p, "/") >= 2 {
+	if strings.Count(p, "/")+strings.Count(p, "\\") >= 2 {
 		return true
 	}
 	ext := filepath.Ext(p)

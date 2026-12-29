@@ -38,6 +38,8 @@ func collectDocs(root string) ([]indexDoc, error) {
 			return nil
 		}
 		rel, _ := filepath.Rel(root, path)
+		// Windows 上统一成正斜杠：source 是跨包（索引/语义检索/词法召回）共用的键。
+		rel = filepath.ToSlash(rel)
 		rel = strings.TrimSuffix(rel, ".md")
 		summary := ""
 		for _, line := range strings.Split(string(data), "\n") {
@@ -89,6 +91,8 @@ func collectDocs(root string) ([]indexDoc, error) {
 			return nil
 		}
 		rel, _ := filepath.Rel(root, path)
+		// Windows 上统一成正斜杠：source 是跨包（索引/语义检索/词法召回）共用的键。
+		rel = filepath.ToSlash(rel)
 		rel = strings.TrimSuffix(rel, ".md")
 		text := contentSection(string(data))
 		if text == "" {

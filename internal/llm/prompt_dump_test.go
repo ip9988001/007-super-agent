@@ -51,14 +51,8 @@ func TestDumpPromptWritesGzip(t *testing.T) {
 	if body.TaskID != "task-1" || body.SessionID != "s-1" || body.URL == "" || body.TS == "" {
 		t.Fatalf("元数据缺失: %+v", body)
 	}
-	// 0600：留痕里有用户原文，不能给别人读。
-	info, err := os.Stat(files[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("文件权限 = %o, want 600", perm)
-	}
+	// 0600：留痕里有用户原文，不能给别人读（Windows 无 POSIX 权限位，见平台 helper）。
+	checkPromptDumpPerm(t, files[0])
 }
 
 func TestDumpPromptDisabledByEnv(t *testing.T) {

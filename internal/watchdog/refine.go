@@ -13,7 +13,9 @@ package watchdog
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -57,7 +59,9 @@ func (w *Watchdog) RefineDaily(ctx context.Context, mem *memory.Store, date stri
 	}
 	text, err := mem.ReadL1(date)
 	if err != nil {
-		if os.IsNotExist(err) || strings.Contains(err.Error(), "no such file") {
+		// errors.Is 会沿 %w 链识别「文件不存在」（Windows 的错误文本是
+		// "The system cannot find the file specified"，没有 "no such file"）。
+		if errors.Is(err, fs.ErrNotExist) || os.IsNotExist(err) || strings.Contains(err.Error(), "no such file") {
 			res.Skipped = true
 			log.Printf("refine %s: 当天无 L1 日志，跳过", date)
 			return res, nil
@@ -110,6 +114,12 @@ func beijingNow() time.Time {
 		loc = time.FixedZone("CST", 8*3600)
 	}
 	return time.Now().In(loc)
+}
+
+// MarkRefineDone 写「当天已精炼」标记（super-agent refine-run 计划任务
+// 跑成功后调用，与 RefineLoop 同口径：内容为北京时间日期）。
+func MarkRefineDone(dataDir string) error {
+	return os.WriteFile(refineMarkerFile(dataDir), []byte(beijingNow().Format("2006-01-02")+"\n"), 0o600)
 }
 
 // shouldRefine 判断现在是否该跑精炼：北京时间 04:00–04:15，

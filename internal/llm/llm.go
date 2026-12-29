@@ -35,15 +35,18 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
+	"007-super-agent/internal/config"
 	"007-super-agent/internal/executor"
 	"007-super-agent/internal/ledger"
 	"007-super-agent/internal/memory"
 	"007-super-agent/internal/prompt"
 	"007-super-agent/internal/registry"
 	"007-super-agent/internal/sanitize"
+	"007-super-agent/internal/winenv"
 )
 
 // DeepSeek 兼容 OpenAI 的地址与默认超时。
@@ -186,7 +189,8 @@ func ResolveAPIKey() (string, bool) {
 	if v := os.Getenv("DEEPSEEK_API_KEY"); v != "" {
 		return v, true
 	}
-	for _, cand := range []string{os.Getenv("SUPER_AGENT_ENV"), "/etc/super-agent/.env", "./.env"} {
+	cands := append([]string{os.Getenv("SUPER_AGENT_ENV")}, config.DefaultEnvCandidates()...)
+	for _, cand := range cands {
 		if cand == "" {
 			continue
 		}
@@ -578,16 +582,20 @@ func BuildArgv(reg *registry.Registry, toolID string, args []string) ([]string, 
 	if !ok {
 		return nil, fmt.Errorf("llm: 工具 %q 不在总账里", toolID)
 	}
-	argv := strings.Fields(ep)
-	if len(argv) == 0 {
+	fields := strings.Fields(ep)
+	if len(fields) == 0 {
 		return nil, ErrEmptyEntryPoint
 	}
+	// 平台差异（Windows）：.sh/.py/.js 入口分流到 Git Bash/python/node，
+	// Linux 绝对路径映射成 Windows 命令名；Unix 上 winenv.AdaptArgv 是恒等变换。
+	argv := winenv.AdaptArgv(fields)
 	// 模型常把工具名也写进 inputs（照着 L3 里的整行命令抄），
 	// 首参数与命令名重复时直接去掉——argv[0] 已是工具名，
 	// 再拼一遍会让它变成传给工具的第一个参数（比如 Chrome 会
 	// 把 "chrome-nosandbox" 当 URL 去打开）。只去一个，且只当
 	// 首参数与命令名字面相等时才去，别的参数原样保留。
-	if len(args) > 0 && args[0] == argv[0] {
+	// （比较用 entry_point 原始首词，Windows 上 argv[0] 可能已被换成解释器。）
+	if len(args) > 0 && args[0] == fields[0] {
 		args = args[1:]
 	}
 	if err := ValidateArgs(args); err != nil {
@@ -793,7 +801,7 @@ func (c *Client) dumpPrompt(msgs []Message, taskID, url string) {
 		log.Printf("llm: prompt 留痕序列化失败 task=%s: %v", taskID, err)
 		return
 	}
-	name := fmt.Sprintf("%d-%s.json.gz", time.Now().UnixNano(), hex.EncodeToString(sum[:8]))
+	name := fmt.Sprintf("%d-%s.json.gz", nextPromptStamp(), hex.EncodeToString(sum[:8]))
 	path := filepath.Join(dir, name)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -811,6 +819,25 @@ func (c *Client) dumpPrompt(msgs []Message, taskID, url string) {
 	}
 	prunePromptFiles(dir, promptDumpMaxPerTask)
 	prunePromptTasks(promptsDir, promptDumpMaxTasks)
+}
+
+// promptStamp 是上一次 prompt 留痕文件名用的时间戳（UnixNano）。
+var promptStamp atomic.Int64
+
+// nextPromptStamp 返回严格递增的纳秒时间戳：Windows 时钟粒度较粗，
+// 连续两次留痕可能拿到同一个 UnixNano，O_EXCL 会撞名丢文件；这里保证
+// 每次至少 +1，文件名保持「时间戳-哈希」格式不变。
+func nextPromptStamp() int64 {
+	for {
+		now := time.Now().UnixNano()
+		prev := promptStamp.Load()
+		if now <= prev {
+			now = prev + 1
+		}
+		if promptStamp.CompareAndSwap(prev, now) {
+			return now
+		}
+	}
 }
 
 // safeTaskID 把 taskID 变成安全的单层目录名（模型/用户给的字符串不可信）。
