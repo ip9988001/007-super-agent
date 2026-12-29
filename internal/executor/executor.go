@@ -224,14 +224,14 @@ func (e *Executor) record(r *Result) error {
 		return nil
 	}
 	rec := ledger.ExecutionRecord{
-		SessionID:  r.SessionID,
-		TaskID:     r.TaskID,
-		ToolID:     r.ToolID,
-		Command:    r.Command,
-		ExitCode:   r.ExitCode,
-		StdoutTail: r.StdoutTail,
-		ErrHead:    r.ErrHead,
-		DurationMs: r.DurationMs,
+		SessionID:    r.SessionID,
+		TaskID:       r.TaskID,
+		ToolID:       r.ToolID,
+		Command:      r.Command,
+		ExitCode:     r.ExitCode,
+		StdoutTail:   r.StdoutTail,
+		ErrHead:      r.ErrHead,
+		DurationMs:   r.DurationMs,
 		Status:       r.Status,
 		Mode:         r.Mode,
 		ParentTaskID: r.ParentTaskID,
@@ -278,6 +278,15 @@ func (e *Executor) LastStage(taskID, toolID string) (stageNo int, artifactPath s
 // 环境自检已下移到 runCmd（原生工具不走 checkEnv）：即使外部 shell 环境异常，
 // 进程内 read/ls/edit/find/grep 等原生工具仍然可用。
 func (e *Executor) Run(req RunRequest) (*Result, *Handle, error) {
+	return e.RunCtx(context.Background(), req)
+}
+
+// RunCtx 与 Run 相同，但把调用方 ctx 接进子进程：ctx 取消（WebUI「停止」）时
+// 由 runCmd 的 ctx.Done 分支杀掉整个进程组，不留孤儿。
+func (e *Executor) RunCtx(ctx context.Context, req RunRequest) (*Result, *Handle, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if req.Timeout <= 0 {
 		return nil, nil, ErrInvalidTimeout
 	}
@@ -291,26 +300,36 @@ func (e *Executor) Run(req RunRequest) (*Result, *Handle, error) {
 	cmdStr := strings.Join(req.Argv, " ")
 
 	if timeout <= InlineThreshold {
-		r, err := e.runInline(req, cmdStr, timeout)
+		r, err := e.runInlineCtx(ctx, req, cmdStr, timeout)
 		if err != nil {
 			return nil, nil, err
 		}
 		return r, nil, nil
 	}
-	h := e.runBackground(req, cmdStr, timeout)
+	h := e.runBackgroundCtx(ctx, req, cmdStr, timeout)
 	return nil, h, nil
 }
 
 // runInline 内联跑一条短命令，等结果。
 func (e *Executor) runInline(req RunRequest, cmdStr string, timeout time.Duration) (*Result, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	return e.runInlineCtx(context.Background(), req, cmdStr, timeout)
+}
+
+// runInlineCtx 同 runInline，带父 ctx（取消即杀组）。
+func (e *Executor) runInlineCtx(parent context.Context, req RunRequest, cmdStr string, timeout time.Duration) (*Result, error) {
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	return e.runCmd(ctx, req, cmdStr, timeout, cancel)
 }
 
 // runBackground 起一条长任务，立刻返回句柄。
 func (e *Executor) runBackground(req RunRequest, cmdStr string, timeout time.Duration) *Handle {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	return e.runBackgroundCtx(context.Background(), req, cmdStr, timeout)
+}
+
+// runBackgroundCtx 同 runBackground，带父 ctx（取消即杀组）。
+func (e *Executor) runBackgroundCtx(parent context.Context, req RunRequest, cmdStr string, timeout time.Duration) *Handle {
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	h := &Handle{TaskID: req.TaskID, StartedAt: time.Now(), done: make(chan struct{}), cancel: cancel}
 	go func() {
 		defer close(h.done)
@@ -357,8 +376,8 @@ func (e *Executor) runCmd(ctx context.Context, req RunRequest, cmdStr string, ti
 				r := &Result{
 					TaskID: req.TaskID, SessionID: req.SessionID, ToolID: req.ToolID,
 					Command: cmdStr, ExitCode: -1, Status: "failure",
-					DurationMs: time.Since(start).Milliseconds(),
-					ErrHead:    truncateRunes("环境缺失："+aerr.Error(), 600),
+					DurationMs:   time.Since(start).Milliseconds(),
+					ErrHead:      truncateRunes("环境缺失："+aerr.Error(), 600),
 					ParentTaskID: req.ParentTaskID,
 				}
 				if recErr := e.record(r); recErr != nil {
@@ -395,7 +414,7 @@ func (e *Executor) runCmd(ctx context.Context, req RunRequest, cmdStr string, ti
 		r := &Result{
 			TaskID: req.TaskID, SessionID: req.SessionID, ToolID: req.ToolID, Command: cmdStr,
 			ExitCode: -1, Status: "failure", DurationMs: time.Since(start).Milliseconds(),
-			ErrHead: truncateRunes(fmt.Sprintf("executor: 启动失败: %v", serr), 600),
+			ErrHead:      truncateRunes(fmt.Sprintf("executor: 启动失败: %v", serr), 600),
 			ParentTaskID: req.ParentTaskID,
 		}
 		if recErr := e.record(r); recErr != nil {
@@ -421,11 +440,11 @@ func (e *Executor) runCmd(ctx context.Context, req RunRequest, cmdStr string, ti
 	dur := time.Since(start)
 	r := &Result{
 		TaskID: req.TaskID, SessionID: req.SessionID, ToolID: req.ToolID, Command: cmdStr,
-		StdoutTail: lastLines(stdout.String(), 20),
-		ErrHead:    truncateRunes(stderr.String(), 600),
-		DurationMs: dur.Milliseconds(),
-		StdoutFull: capFullOutput(stdout.String()),
-		StderrFull: capFullOutput(stderr.String()),
+		StdoutTail:   lastLines(stdout.String(), 20),
+		ErrHead:      truncateRunes(stderr.String(), 600),
+		DurationMs:   dur.Milliseconds(),
+		StdoutFull:   capFullOutput(stdout.String()),
+		StderrFull:   capFullOutput(stderr.String()),
 		ParentTaskID: req.ParentTaskID,
 	}
 	if runErr != nil {
@@ -465,11 +484,11 @@ func (e *Executor) runNative(ctx context.Context, req RunRequest, cmdStr string,
 	dur := time.Since(start)
 	r := &Result{
 		TaskID: req.TaskID, SessionID: req.SessionID, ToolID: req.ToolID, Command: cmdStr,
-		StdoutTail: lastLines(stdout, 20),
-		ErrHead:    truncateRunes(stderr, 600),
-		DurationMs: dur.Milliseconds(),
-		StdoutFull: capFullOutput(stdout),
-		StderrFull: capFullOutput(stderr),
+		StdoutTail:   lastLines(stdout, 20),
+		ErrHead:      truncateRunes(stderr, 600),
+		DurationMs:   dur.Milliseconds(),
+		StdoutFull:   capFullOutput(stdout),
+		StderrFull:   capFullOutput(stderr),
 		ParentTaskID: req.ParentTaskID,
 	}
 	if exitCode == 0 {

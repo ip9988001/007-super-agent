@@ -177,12 +177,12 @@ func TestSessionStore_CorruptStateAlertsAndRecovers(t *testing.T) {
 	}
 }
 
-func TestSessionStore_RolloverKeepsFivePrev(t *testing.T) {
+func TestSessionStore_RolloverKeepsMaxPrev(t *testing.T) {
 	dir := t.TempDir()
 	s := NewSessionStore(dir)
 	key := "wecom:door-test5"
 	s.Ensure(key)
-	for i := 0; i < 7; i++ {
+	for i := 0; i < SessionMaxPrev+2; i++ {
 		newID := NewSessionID()
 		if err := s.Rollover(key, newID, "摘要", "LLM 摘要", 300001); err != nil {
 			t.Fatalf("Rollover %d: %v", i, err)
@@ -195,8 +195,8 @@ func TestSessionStore_RolloverKeepsFivePrev(t *testing.T) {
 	if len(st.PrevSessions) != SessionMaxPrev {
 		t.Fatalf("prev_sessions 应只留 %d 段，得到 %d 段", SessionMaxPrev, len(st.PrevSessions))
 	}
-	if st.Rollovers != 7 {
-		t.Fatalf("翻新次数应为 7，得到 %d", st.Rollovers)
+	if st.Rollovers != SessionMaxPrev+2 {
+		t.Fatalf("翻新次数应为 %d，得到 %d", SessionMaxPrev+2, st.Rollovers)
 	}
 	if st.LastTokens != 0 {
 		t.Fatalf("翻新后 last_tokens 应清零，得到 %d", st.LastTokens)

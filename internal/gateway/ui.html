@@ -279,6 +279,17 @@
     box-shadow:0 3px 10px rgba(6,165,82,.28);flex:0 0 auto}
   .composer .send:hover{filter:brightness(1.05)}
   .composer .send:disabled{opacity:.5}
+  /* 运行中：发送键 → 红色停止键（白色方块） */
+  .composer .send.stop{background:#e5484d;border-color:#e5484d;box-shadow:0 3px 10px rgba(229,72,77,.3);position:relative;background-image:none}
+  .composer .send.stop::after{content:"";position:absolute;left:50%;top:50%;width:14px;height:14px;
+    transform:translate(-50%,-50%);background:#fff;border-radius:3px}
+  .composer .send.stop:hover{filter:brightness(1.08)}
+  /* 「加载更早」：翻到更早的轮次（跨翻新段） */
+  .load-earlier-wrap{display:flex;justify-content:center;padding:2px 0 10px}
+  .load-earlier{font:600 12px/1 inherit;color:var(--accent-deep);background:var(--accent-wash);
+    border:1px solid var(--accent-soft);border-radius:999px;padding:7px 14px;cursor:pointer}
+  .load-earlier:hover{filter:brightness(.98)}
+  .load-earlier:disabled{opacity:.6;cursor:default}
   @media(max-width:760px){
     .composer-box{border-radius:14px}
     .composer textarea{height:64px}
@@ -676,7 +687,7 @@
   </div>
 </footer>
 <script>
-const S = { sessions: [], current: null, detail: null, account: null, busy: false, files: [], running: null, openStep: null };
+const S = { sessions: [], current: null, detail: null, account: null, busy: false, files: [], running: null, openStep: null, stopping: false, loadingEarlier: false };
 const $ = id => document.getElementById(id);
 const isMobile = () => matchMedia("(max-width:760px)").matches;
 
@@ -877,6 +888,7 @@ async function loadSessions(){
   try{
     S.sessions = await jget("/sessions");
     renderSessions();
+    updateSendBtn();
   }catch(e){ $("stMsg").innerHTML='<span class="err">会话列表加载失败</span>'; }
 }
 
@@ -1005,6 +1017,7 @@ async function renameSession(key){
 
 async function openSession(key){
   S.current = key;
+  updateSendBtn();
   document.querySelectorAll(".sess").forEach(el=>el.classList.toggle("active", el.dataset.key===key));
   await loadDetail();
   if(S.current===key) markCurrentRead();
@@ -1026,7 +1039,16 @@ async function markCurrentRead(){
 async function loadDetail(){
   if(!S.current) return;
   try{
-    S.detail = await jget(`/sessions/${encodeURIComponent(S.current)}?n=50`);
+    const fresh = await jget(`/sessions/${encodeURIComponent(S.current)}?n=50`);
+    // 点过「加载更早」后，3 秒轮询只拿最近 50 轮：把此前已加载的更早轮次按 task_id
+    // 去重后拼回前面，别让刷新把翻出来的旧轮次冲掉。
+    if(S.detail && fresh && S.detail.brief && fresh.brief && S.detail.brief.key === fresh.brief.key
+       && (S.detail.rounds||[]).length > (fresh.rounds||[]).length){
+      const seen = new Set((fresh.rounds||[]).map(r=>r.task_id));
+      const older = (S.detail.rounds||[]).filter(r=>!seen.has(r.task_id));
+      fresh.rounds = older.concat(fresh.rounds||[]);
+    }
+    S.detail = fresh;
     if(S.pending && S.detail && S.detail.rounds && S.detail.rounds.some(r=>r.ts && new Date(r.ts).getTime() >= S.pending.ts)){
       S.pending = null; S.detailKey = null;
     }
@@ -1203,6 +1225,13 @@ function renderStream(){
   const rounds = d.rounds;
   const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
   box.innerHTML = tab === "chat" ? renderChatHtml(rounds) : renderTrajHtml(rounds);
+  // 还有更早的轮次（跨翻新段合并后的 total 大于已显示条数）→ 顶部显示「加载更早」
+  if(typeof d.total === "number" && d.total > rounds.length){
+    box.insertAdjacentHTML("afterbegin",
+      `<div class="load-earlier-wrap"><button class="load-earlier" id="btnLoadEarlier" title="加载更早的会话内容">加载更早（已显示最近 ${rounds.length} / 共 ${d.total} 轮）</button></div>`);
+    const le = box.querySelector("#btnLoadEarlier");
+    if(le) le.onclick = loadEarlier;
+  }
   bindCodeCopy(box); bindLightbox(box);
   box.querySelectorAll(".md pre.md-code").forEach(pre=>{
     if(pre.dataset.folded) return;
@@ -1266,6 +1295,37 @@ function renderStream(){
       <div class="time">${fmtClock(new Date(S.pending.ts).toISOString())} · 执行中</div></div>`);
   }
   if(nearBottom || S.pending) box.scrollTop = box.scrollHeight;
+}
+
+// 「加载更早」：向前翻一页（before=已显示的轮数），拼到当前列表前面并保持视口位置。
+async function loadEarlier(){
+  const d = S.detail, key = S.current;
+  if(!d || !key || S.loadingEarlier) return;
+  S.loadingEarlier = true;
+  const btn = $("btnLoadEarlier");
+  if(btn){ btn.disabled = true; btn.textContent = "加载中…"; }
+  try{
+    const before = (d.rounds||[]).length;
+    const j = await jget(`/sessions/${encodeURIComponent(key)}?n=50&before=${before}`);
+    if(S.current !== key) return;
+    if(j && Array.isArray(j.rounds) && j.rounds.length){
+      const have = new Set((d.rounds||[]).map(r=>r.task_id));
+      const older = j.rounds.filter(r=>!have.has(r.task_id));
+      if(typeof j.total === "number") d.total = j.total;
+      const box = $("stream");
+      const keepBottom = box ? box.scrollHeight - box.scrollTop : 0;
+      d.rounds = older.concat(d.rounds||[]);
+      S.detailKey = null;
+      renderStream();
+      if(box) box.scrollTop = Math.max(0, box.scrollHeight - keepBottom);
+      return;
+    }
+    if(btn && btn.isConnected){ btn.disabled = false; btn.textContent = "没有更早的会话内容了"; }
+  }catch(e){
+    if(btn && btn.isConnected){ btn.disabled = false; btn.textContent = "加载更早失败，点击重试"; }
+  }finally{
+    S.loadingEarlier = false;
+  }
 }
 
 async function togglePane(btn){
@@ -1380,9 +1440,44 @@ $("input").addEventListener("paste", e=>{
   if(files.length){ e.preventDefault(); uploadFiles(files); }
 });
 
+// —— 发送 / 停止 按钮态：当前会话有任务在跑 → 红色停止键 ——
+// 判断来源：① 本轮刚发出、SSE finished 前的本地标记；② /sessions 返回的 running（刷新/切会话后）。
+function currentSessionRunning(){
+  if(S.running && S.running.taskId && S.running.sessionKey === S.current) return true;
+  if(!S.current) return false;
+  const s = (S.sessions||[]).find(x=>x.key===S.current);
+  return !!(s && s.running);
+}
+function updateSendBtn(){
+  const b = $("btnSend"); if(!b) return;
+  const on = currentSessionRunning();
+  b.classList.toggle("stop", on);
+  b.title = on ? (S.stopping ? "正在停止…" : "停止") : "发送";
+  b.setAttribute("aria-label", b.title);
+  b.disabled = !!S.stopping;
+}
+async function stopTask(){
+  if(S.stopping) return;
+  S.stopping = true; updateSendBtn();
+  $("stMsg").textContent = "正在停止…";
+  try{
+    const key = S.current || "";
+    const r = await fetch(`/sessions/${encodeURIComponent(key)}/stop`, {method:"POST"});
+    if(!r.ok) throw new Error("HTTP "+r.status);
+    const j = await r.json();
+    const n = (j && j.cancelled) ? j.cancelled.length : 0;
+    $("stMsg").textContent = n ? "已停止（用户取消）" : "当前没有运行中的任务";
+  }catch(e){
+    $("stMsg").innerHTML='<span class="err">停止失败：'+esc(String(e))+'</span>';
+  }finally{
+    S.stopping = false; updateSendBtn();
+    setTimeout(async ()=>{ await loadSessions(); if(S.current) loadDetail(); }, 600);
+  }
+}
+
 async function send(){
   const ta = $("input"), text = ta.value.trim();
-  if((!text && !S.files.length) || S.busy) return;
+  if((!text && !S.files.length) || S.busy || currentSessionRunning()) return;
   S.busy = true; $("btnSend").disabled = true; $("stMsg").textContent = "发送中…";
   let body = text;
   if(S.files.length){
@@ -1391,8 +1486,8 @@ async function send(){
   const tid = "ui-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2,6);
   if(!S.current) S.current = newSessionKey();
   const payload = { task_id: tid, text: body, session_key: S.current };
-  S.running = { taskId: tid, startedAt: Date.now(), steps: [] };
-  renderRunning();
+  S.running = { taskId: tid, sessionKey: S.current, startedAt: Date.now(), steps: [] };
+  renderRunning(); updateSendBtn();
   try{
     const r = await fetch("/wake", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(payload)});
     if(!r.ok) throw new Error(await r.text());
@@ -1403,10 +1498,10 @@ async function send(){
       if(!S.current && S.sessions.length){ await openSession(S.sessions[0].key); } else { await loadDetail(); }
     }, 900);
   }catch(e){ $("stMsg").innerHTML='<span class="err">发送失败：'+esc(String(e))+'</span>'; }
-  finally{ S.busy=false; $("btnSend").disabled=false; }
+  finally{ S.busy=false; $("btnSend").disabled=false; updateSendBtn(); }
 }
 
-$("btnSend").onclick = send;
+$("btnSend").onclick = ()=>{ if(currentSessionRunning()) stopTask(); else send(); };
 $("input").addEventListener("keydown", e=>{ if(e.key==="Enter"&&!e.shiftKey){ e.preventDefault(); send(); } });
 $("btnNew").onclick = ()=>{
   S.current = newSessionKey(); S.detail = null; S.detailKey = null;
@@ -1563,7 +1658,7 @@ function initEvents(){
         return;
       }
       if(d && d.type==="finished"){
-        if(S.running && d.task_id===S.running.taskId){ S.running = null; renderRunning(); }
+        if(S.running && d.task_id===S.running.taskId){ S.running = null; renderRunning(); updateSendBtn(); }
         S.pending = null; S.detailKey = null;
         loadSessions(); if(S.current) loadDetail();
         // 用户正在看当前会话 → 结果到达即视为已查看（绿点变白/红）；不在看则保持未读绿点。

@@ -73,9 +73,15 @@ type SessionRoundView struct {
 }
 
 // SessionDetailView 是单个会话的详情。
+// Total / Before / HasMore 是「翻新分段 + 向前翻页」用的分页信息：
+// 轮次按 prev_sessions（旧→新）+ 当前段合并后，From end 取 n 条；total=全部轮数，
+// before=本页从最新起跳过的轮数，has_more=还有更早的轮次（WebUI「加载更早」）。
 type SessionDetailView struct {
-	Brief  SessionBrief       `json:"brief"`
-	Rounds []SessionRoundView `json:"rounds"`
+	Brief   SessionBrief       `json:"brief"`
+	Rounds  []SessionRoundView `json:"rounds"`
+	Total   int                `json:"total"`
+	Before  int                `json:"before"`
+	HasMore bool               `json:"has_more"`
 }
 
 // titleText 从任务原文里取一个适合当标题的短句：
@@ -187,8 +193,28 @@ func (s *SessionStore) replyArtifactText(taskID string) string {
 	return t
 }
 
-// SessionDetail 返回单个会话的简报 + 最近 n 轮；key 不存在返回 nil。
+// allRounds 按时间顺序返回该会话的全部轮次：prev_sessions（旧→新）各段 + 当前段。
+// 翻新只是把模型上下文换段，WebUI 的历史展示不应因此丢掉旧段。
+func (s *SessionStore) allRounds(st *SessionState) []SessionRound {
+	if st == nil {
+		return nil
+	}
+	var all []SessionRound
+	for _, p := range st.PrevSessions {
+		all = append(all, s.Rounds(p.SessionID, 0)...)
+	}
+	all = append(all, s.Rounds(st.SessionID, 0)...)
+	return all
+}
+
+// SessionDetail 返回单个会话的简报 + 最近 n 轮（跨翻新段合并后的最近 n 轮）；key 不存在返回 nil。
 func (s *SessionStore) SessionDetail(key string, n int) any {
+	return s.SessionDetailPage(key, n, 0)
+}
+
+// SessionDetailPage 与 SessionDetail 相同，但支持按 before 向前翻页：
+// before=0 取最近 n 轮；before=k 取更早的 n 轮（从最新起跳过 k 轮）。
+func (s *SessionStore) SessionDetailPage(key string, n, before int) any {
 	st := s.Snapshot(key)
 	if st == nil {
 		return nil
@@ -196,13 +222,20 @@ func (s *SessionStore) SessionDetail(key string, n int) any {
 	if n <= 0 || n > 200 {
 		n = 20
 	}
-	rounds := s.Rounds(st.SessionID, n)
-	// 翻新后新段还没有轮次时，回退显示上一段（否则界面会显示"这个会话还没有任务"）。
-	if len(rounds) == 0 {
-		for i := len(st.PrevSessions) - 1; i >= 0 && len(rounds) == 0; i-- {
-			rounds = s.Rounds(st.PrevSessions[i].SessionID, n)
-		}
+	if before < 0 {
+		before = 0
 	}
+	all := s.allRounds(st)
+	total := len(all)
+	end := total - before
+	if end < 0 {
+		end = 0
+	}
+	start := end - n
+	if start < 0 {
+		start = 0
+	}
+	rounds := all[start:end]
 	views := make([]SessionRoundView, 0, len(rounds))
 	for _, r := range rounds {
 		reply := r.Reply
@@ -233,15 +266,16 @@ func (s *SessionStore) SessionDetail(key string, n int) any {
 		Origin: st.Origin, Mode: st.SubagentMode, Label: st.Label,
 		DelegationDepth: st.DelegationDepth,
 	}
-	if len(views) > 0 {
-		last := views[len(views)-1]
+	// 简报的状态/标题取「最新一轮」（不是本页最后一条——翻旧页时本页可能全是旧的）。
+	if total > 0 {
+		last := all[total-1]
 		brief.Status = last.Status
 		brief.LastTask = truncateRunes(titleText(last.TaskText), 80)
 		if brief.Title == "" || brief.Title == "【任务书】" {
 			brief.Title = truncateRunes(titleText(last.TaskText), 40)
 		}
 	}
-	return SessionDetailView{Brief: brief, Rounds: views}
+	return SessionDetailView{Brief: brief, Rounds: views, Total: total, Before: before, HasMore: start > 0}
 }
 
 // Rename 改会话标题（只影响列表展示，不影响上下文与轮次）。

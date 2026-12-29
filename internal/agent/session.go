@@ -31,8 +31,9 @@ const (
 	SessionStateFile = "session-state.json"
 	// SessionHistoryDir 是会话历史目录（data/sessions/ 下，每会话一个 .jsonl）。
 	SessionHistoryDir = "sessions"
-	// SessionMaxPrev 是 prev_sessions 最多留几段（对齐二号留 5）。
-	SessionMaxPrev = 5
+	// SessionMaxPrev 是 prev_sessions 最多留几段（原 5，放宽到 20：WebUI 跨段显示 +
+	// 「加载更早」能翻到更早的段；每段只是一条小记录，state 文件增长可忽略）。
+	SessionMaxPrev = 20
 	// SessionStateBackups 是 state 写前备份最多留几份。
 	SessionStateBackups = 3
 	// SessionRoundTextRunes 是【模型上下文重放】里 task_text / reply 单项截断（2000 字）。

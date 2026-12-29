@@ -23,6 +23,7 @@
 package gateway
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -78,6 +79,17 @@ type Envelope struct {
 	// GroupID 是协作群 root 任务号（阶段 13）：子智能体结算唤醒父任务、
 	// 群聊发给主智能体的新轮都带着它，新任务仍落在同一个协作群里。
 	GroupID string `json:"group_id,omitempty"`
+	// ctx 是本轮任务的取消上下文（gateway 在 processLane 注入；零值 = Background）。
+	// 不进 JSON：只用于进程内传递「用户点了停止」的取消信号。
+	ctx context.Context
+}
+
+// Context 返回本轮任务的取消上下文（WebUI「停止」时被 cancel；未注入时返回 Background）。
+func (e Envelope) Context() context.Context {
+	if e.ctx != nil {
+		return e.ctx
+	}
+	return context.Background()
 }
 
 // Receipt 是立即返回的回执（不等待执行结果）。
@@ -99,14 +111,15 @@ type Watermark struct {
 type pendingItem struct {
 	env           Envelope
 	firstSeen     time.Time
-	merged        int      // 合并进来的同 task_id 信数（不含首封）
-	appendedTexts []string // 合并进来的追加信原文（G2-23 号；take 时拼进 env.Text）
-	mergeOpen     bool     // 首封后又来了同 task_id 追加信，正在合并窗口内
-	seq           int64    // 入站序号（0 表示没给）
-	rowID         int64    // inbox_queue 行 id（0 表示没落盘，如 led 为 nil）
-	running       bool     // 是否已把 inbox 行标过 RUNNING（放回重取时不再重复标）
-	resultStatus  string   // handler 返回的 L1 状态（G1-1 号：agent_error 时 finish 标 FAILED）
-	panicMsg      string   // handler panic 的值（G1-6 号：finish 写失败回执与 fail_reason 用）
+	merged        int                // 合并进来的同 task_id 信数（不含首封）
+	appendedTexts []string           // 合并进来的追加信原文（G2-23 号；take 时拼进 env.Text）
+	mergeOpen     bool               // 首封后又来了同 task_id 追加信，正在合并窗口内
+	seq           int64              // 入站序号（0 表示没给）
+	rowID         int64              // inbox_queue 行 id（0 表示没落盘，如 led 为 nil）
+	running       bool               // 是否已把 inbox 行标过 RUNNING（放回重取时不再重复标）
+	resultStatus  string             // handler 返回的 L1 状态（G1-1 号：agent_error 时 finish 标 FAILED）
+	panicMsg      string             // handler panic 的值（G1-6 号：finish 写失败回执与 fail_reason 用）
+	cancel        context.CancelFunc // 本轮任务的取消函数（WebUI「停止」→ CancelSession 调它）；finish 清空
 }
 
 // InspectView 是只读清单（工具 / skills / capabilities）。
@@ -140,6 +153,9 @@ type TaskView interface {
 type SessionView interface {
 	ListSessions() any
 	SessionDetail(key string, n int) any
+	// SessionDetailPage 同 SessionDetail，但按 before（从最新起跳过的轮数）向前翻页：
+	// before=0 取最近 n 轮；before=k 取更早的 n 轮。返回的 detail 带 total/before/has_more。
+	SessionDetailPage(key string, n, before int) any
 	Rename(key, title string) error
 	Delete(key string) error
 	// MarkRead 标记会话已查看（POST /sessions/<key>/read）：侧栏未读绿点变白点。
@@ -267,6 +283,33 @@ func (g *Gateway) InFlight() int {
 	return len(g.running) + len(g.pending)
 }
 
+// CancelSession 请求停止某会话正在跑的任务（WebUI「停止」按钮，
+// POST /sessions/<key>/stop）：取消它的 task ctx —— 在途模型请求、
+// 正在跑的工具子进程（executor 按 ctx 杀进程组）、以及该任务的子智能体一起停。
+// 返回被取消的 task_id 列表（没有可取消的任务时为空切片）。
+func (g *Gateway) CancelSession(sessionKey string) []string {
+	ids := []string{}
+	if strings.TrimSpace(sessionKey) == "" {
+		return ids
+	}
+	var cancels []context.CancelFunc
+	g.mu.Lock()
+	for id, it := range g.running {
+		if it == nil || it.cancel == nil {
+			continue
+		}
+		if it.env.SessionKey == sessionKey {
+			ids = append(ids, id)
+			cancels = append(cancels, it.cancel)
+		}
+	}
+	g.mu.Unlock()
+	for _, c := range cancels {
+		c()
+	}
+	return ids
+}
+
 // New 建网关。handler 由双车道 worker 并发调用，返回 L1 状态串（供 finish 标 DONE/FAILED），调用方须保证 handler
 // 自身并发安全（memory.Store、ledger、executor 均已串行化）。
 func New(cfg *config.Config, led *ledger.Ledger, handler func(Envelope) string) *Gateway {
@@ -330,6 +373,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 不碰 /wake 的入队与车道；未注入时按 404 处理，行为与改造前一致。
 	if (r.Method == http.MethodPatch || r.Method == http.MethodDelete) && strings.HasPrefix(r.URL.Path, "/sessions/") {
 		g.serveSessionMutate(w, r)
+		return
+	}
+	if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/sessions/") && strings.HasSuffix(r.URL.Path, "/stop") {
+		g.serveSessionStop(w, r)
 		return
 	}
 	if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/sessions/") && strings.HasSuffix(r.URL.Path, "/read") {
@@ -713,6 +760,13 @@ func (g *Gateway) tryDispatch(it *pendingItem) {
 // 不暂停任务本身；handler 崩溃只记，不杀 worker。
 func (g *Gateway) processLane(it *pendingItem) {
 	defer g.inflight.Done()
+	// 本轮任务的可取消 ctx：WebUI「停止」(POST /sessions/<key>/stop) → CancelSession
+	// 调 cancel → agent.Run / 模型 HTTP 请求 / 工具子进程 / 子智能体一起停。
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	g.mu.Lock()
+	it.cancel = cancel
+	g.mu.Unlock()
 	g.publishEvent("started", it.env.TaskID, "")
 	done := make(chan struct{})
 	var panicked bool
@@ -725,7 +779,9 @@ func (g *Gateway) processLane(it *pendingItem) {
 				log.Printf("gateway handler panic task=%s: %v", it.env.TaskID, r)
 			}
 		}()
-		it.resultStatus = g.handler(it.env)
+		envc := it.env
+		envc.ctx = ctx
+		it.resultStatus = g.handler(envc)
 	}()
 	timer := time.NewTimer(g.laneMigrationOrDefault())
 	defer timer.Stop()
@@ -768,6 +824,7 @@ func (g *Gateway) finish(it *pendingItem, panicked bool) {
 	if g.running[it.env.TaskID] == it {
 		delete(g.running, it.env.TaskID)
 	}
+	it.cancel = nil
 	g.mu.Unlock()
 	now := time.Now().UTC()
 	rec := map[string]any{
@@ -1047,7 +1104,14 @@ func (g *Gateway) serveSessions(w http.ResponseWriter, r *http.Request) {
 			n = v
 		}
 	}
-	detail := g.sessions.SessionDetail(key, n)
+	// before=k：向前翻页（取更早的 n 轮，跳过最新 k 轮）——WebUI「加载更早」按钮。
+	before := 0
+	if q := r.URL.Query().Get("before"); q != "" {
+		if v, err := strconv.Atoi(q); err == nil && v > 0 {
+			before = v
+		}
+	}
+	detail := g.sessions.SessionDetailPage(key, n, before)
 	if detail == nil {
 		http.Error(w, "session not found", http.StatusNotFound)
 		return
@@ -1457,6 +1521,26 @@ func (g *Gateway) serveSessionRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "read": key})
+}
+
+// serveSessionStop 处理 POST /sessions/<key>/stop：WebUI 的红色「停止」按钮。
+// 取消该会话正在跑的任务（task ctx cancel）；没有在跑的任务也返回 200 + 空列表，
+// 前端按 cancelled 是否非空自行决定提示文案。
+func (g *Gateway) serveSessionStop(w http.ResponseWriter, r *http.Request) {
+	key := strings.TrimPrefix(r.URL.Path, "/sessions/")
+	key = strings.TrimSuffix(key, "/stop")
+	key = strings.TrimSuffix(key, "/")
+	if unescaped, err := url.PathUnescape(key); err == nil {
+		key = unescaped
+	}
+	key = strings.TrimSpace(key)
+	if key == "" {
+		http.Error(w, "session key required", http.StatusBadRequest)
+		return
+	}
+	ids := g.CancelSession(key)
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "session": key, "cancelled": ids})
 }
 
 // serveSessionMutate 处理 PATCH（重命名）与 DELETE（删除）会话。

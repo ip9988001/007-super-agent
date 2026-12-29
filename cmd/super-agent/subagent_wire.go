@@ -66,13 +66,13 @@ func (a *activeMain) closeAndTake() []string {
 
 // subRuntime 是 daemon 里的子智能体运行时接线。
 type subRuntime struct {
-	d        *daemon
-	gw       *gateway.Gateway
-	mgr      *subagent.Manager
-	cfg      *config.Config
-	dataDir  string
-	wsRoot   string
-	model    string
+	d       *daemon
+	gw      *gateway.Gateway
+	mgr     *subagent.Manager
+	cfg     *config.Config
+	dataDir string
+	wsRoot  string
+	model   string
 
 	mu          sync.Mutex
 	active      map[string]*activeMain // taskID -> 在跑主任务
@@ -462,6 +462,14 @@ func (rt *subRuntime) GroupPost(rootID, text string) (any, error) {
 		"ok": true, "target": target.ID, "target_label": target.Label,
 		"message": "已投递给 " + target.Display,
 	}, nil
+}
+
+// InterruptByRoot 停 root 名下正在跑的子智能体（主任务被用户「停止」时调用，整棵子树一起停）。
+func (rt *subRuntime) InterruptByRoot(rootID string) []string {
+	if rt == nil || rt.mgr == nil {
+		return nil
+	}
+	return rt.mgr.InterruptByRoot(rootID)
 }
 
 // GroupInterrupt 请求停止群成员（子智能体）当前轮。

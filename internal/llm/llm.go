@@ -34,6 +34,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -177,9 +178,39 @@ type Client struct {
 func New(model, apiKey string) *Client {
 	return &Client{
 		Model: model, APIKey: apiKey,
-		BaseURL: DefaultBaseURL, Timeout: DefaultTimeout,
+		BaseURL: DefaultBaseURL, Timeout: timeoutFromEnv(),
 		Temperature: 0.2,
 	}
+}
+
+// timeoutFromEnv 读取 TIMEOUT_SEC，与 ResolveAPIKey 同口径先看进程环境再找 .env。
+// 修复：此前 main 只打日志称模型调用按 TIMEOUT_SEC，但 New 始终硬编码 120s，
+// 导致 .env 的 TIMEOUT_SEC 根本不生效。非法值退回 DefaultTimeout。
+func timeoutFromEnv() time.Duration {
+	parse := func(v string) (time.Duration, bool) {
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil || n < 1 || n > 3600 {
+			return 0, false
+		}
+		return time.Duration(n) * time.Second, true
+	}
+	if d, ok := parse(os.Getenv("TIMEOUT_SEC")); ok {
+		return d
+	}
+	cands := append([]string{os.Getenv("SUPER_AGENT_ENV")}, config.DefaultEnvCandidates()...)
+	for _, cand := range cands {
+		if cand == "" {
+			continue
+		}
+		kv, err := parseEnvFile(cand)
+		if err != nil || kv == nil {
+			continue
+		}
+		if d, ok := parse(kv["TIMEOUT_SEC"]); ok {
+			return d
+		}
+	}
+	return DefaultTimeout
 }
 
 // ResolveAPIKey 找密钥：先环境变量 DEEPSEEK_API_KEY，再按
@@ -350,11 +381,51 @@ func (c *Client) chat(ctx context.Context, msgs []Message, taskID, url string) (
 	if timeout <= 0 {
 		timeout = DefaultTimeout
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	// 瞬时上游故障（408/429/5xx、空 choices、响应截断、单次超时）重试两次。
+	// 每次都重新起一个 timeout 窗口；鉴权/参数错误不重试，避免无意义放大。
+	const maxAttempts = 3
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		reply, reasoning, u, retryable, err := c.chatOnce(ctx, body, url, timeout)
+		if err == nil {
+			c.recordExpense(u, taskID)
+			// 思维链旁路：拿到 reasoning_content 时通知（nil 零开销，panic 不连累调用）。
+			if c.OnReasoning != nil && reasoning != "" {
+				func() {
+					defer func() {
+						if pv := recover(); pv != nil {
+							log.Printf("llm: OnReasoning panic task=%s: %v", taskID, pv)
+						}
+					}()
+					c.OnReasoning(taskID, reasoning)
+				}()
+			}
+			return reply, u, nil
+		}
+		lastErr = err
+		if !retryable || attempt == maxAttempts || ctx.Err() != nil {
+			return "", Usage{}, err
+		}
+		wait := time.Duration(1<<uint(attempt-1)) * time.Second
+		log.Printf("llm: 调用重试 task=%s attempt=%d/%d wait=%s err=%v", taskID, attempt, maxAttempts, wait, err)
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return "", Usage{}, lastErr
+		case <-timer.C:
+		}
+	}
+	return "", Usage{}, lastErr
+}
+
+// chatOnce 执行单次 HTTP 调用，并区分上游瞬时错误（可重试）与永久错误。
+func (c *Client) chatOnce(ctx context.Context, body []byte, url string, timeout time.Duration) (reply, reasoning string, u Usage, retryable bool, err error) {
+	actx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(actx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		return "", Usage{}, fmt.Errorf("llm: 建请求失败: %w", err)
+		return "", "", Usage{}, false, fmt.Errorf("llm: 建请求失败: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+c.APIKey)
@@ -364,44 +435,31 @@ func (c *Client) chat(ctx context.Context, msgs []Message, taskID, url string) (
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
-		return "", Usage{}, fmt.Errorf("llm: 调用失败: %w", err)
+		return "", "", Usage{}, ctx.Err() == nil, fmt.Errorf("llm: 调用失败: %w", err)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return "", Usage{}, fmt.Errorf("llm: 读响应失败: %w", err)
+		return "", "", Usage{}, ctx.Err() == nil, fmt.Errorf("llm: 读响应失败: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", Usage{}, fmt.Errorf("llm: API 返回 %d: %s", resp.StatusCode, truncateRunes(string(raw), 600))
+		retryable = resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
+		return "", "", Usage{}, retryable, fmt.Errorf("llm: API 返回 %d: %s", resp.StatusCode, truncateRunes(string(raw), 600))
 	}
 	var cr chatResponse
 	if err := json.Unmarshal(raw, &cr); err != nil {
-		return "", Usage{}, fmt.Errorf("llm: 响应解析失败: %w", err)
+		return "", "", Usage{}, true, fmt.Errorf("llm: 响应解析失败: %w", err)
 	}
 	if len(cr.Choices) == 0 {
-		return "", Usage{}, errors.New("llm: 响应无 choices")
+		return "", "", Usage{}, true, errors.New("llm: 响应无 choices")
 	}
-	u := Usage{
+	u = Usage{
 		PromptTokens:     cr.Usage.PromptTokens,
 		CacheHitTokens:   cr.Usage.PromptCacheHit,
 		CacheMissTokens:  cr.Usage.PromptCacheMiss,
 		CompletionTokens: cr.Usage.CompletionTokens,
 	}
-	c.recordExpense(u, taskID)
-	// 思维链旁路：拿到 reasoning_content 时通知（nil 零开销，panic 不连累调用）。
-	if c.OnReasoning != nil {
-		if r := cr.Choices[0].Message.ReasoningContent; r != "" {
-			func() {
-				defer func() {
-					if pv := recover(); pv != nil {
-						log.Printf("llm: OnReasoning panic task=%s: %v", taskID, pv)
-					}
-				}()
-				c.OnReasoning(taskID, r)
-			}()
-		}
-	}
-	return cr.Choices[0].Message.Content, u, nil
+	return cr.Choices[0].Message.Content, cr.Choices[0].Message.ReasoningContent, u, false, nil
 }
 
 // recordExpense 把一次调用的费用记进 expense_ledger（按 taskID 归属）。
@@ -441,9 +499,14 @@ func (c *Client) withRedline(frozen string) string {
 }
 
 func (c *Client) CallTask(taskID, frozen, tail string) (string, int64, int64, error) {
+	return c.CallTaskCtx(context.Background(), taskID, frozen, tail)
+}
+
+// CallTaskCtx 与 CallTask 相同，但接受调用方 ctx：用户点「停止」时取消在途 HTTP 请求。
+func (c *Client) CallTaskCtx(ctx context.Context, taskID, frozen, tail string) (string, int64, int64, error) {
 	frozen = c.withRedline(frozen)
 	msgs := BuildMessages(Zones{Frozen: frozen, Tail: tail})
-	reply, u, err := c.chatWithTask(context.Background(), msgs, taskID)
+	reply, u, err := c.chatWithTask(ctx, msgs, taskID)
 	if err != nil {
 		return "", 0, 0, err
 	}
@@ -515,9 +578,14 @@ func (c *Client) SummarizeCarryover(ctx context.Context, taskID, material string
 // CallTaskPrefill 与 CallTask 相同，但末尾带 assistant 预填（走 beta）。
 // prefill 为空时等价于 CallTask。
 func (c *Client) CallTaskPrefill(taskID, frozen, tail, prefill string) (string, int64, int64, error) {
+	return c.CallTaskPrefillCtx(context.Background(), taskID, frozen, tail, prefill)
+}
+
+// CallTaskPrefillCtx 同 CallTaskPrefill，带可取消 ctx。
+func (c *Client) CallTaskPrefillCtx(ctx context.Context, taskID, frozen, tail, prefill string) (string, int64, int64, error) {
 	frozen = c.withRedline(frozen)
 	msgs := BuildMessages(Zones{Frozen: frozen, Tail: tail})
-	reply, u, err := c.chatWithTaskPrefill(context.Background(), msgs, taskID, prefill)
+	reply, u, err := c.chatWithTaskPrefill(ctx, msgs, taskID, prefill)
 	if err != nil {
 		return "", 0, 0, err
 	}
@@ -525,9 +593,14 @@ func (c *Client) CallTaskPrefill(taskID, frozen, tail, prefill string) (string, 
 }
 
 func (c *Client) CallTaskCarryover(taskID, frozen, carryover, tail string) (string, int64, int64, error) {
+	return c.CallTaskCarryoverCtx(context.Background(), taskID, frozen, carryover, tail)
+}
+
+// CallTaskCarryoverCtx 同 CallTaskCarryover，带可取消 ctx。
+func (c *Client) CallTaskCarryoverCtx(ctx context.Context, taskID, frozen, carryover, tail string) (string, int64, int64, error) {
 	frozen = c.withRedline(frozen)
 	msgs := BuildMessages(Zones{Frozen: frozen, Carryover: carryover, Tail: tail})
-	reply, u, err := c.chatWithTask(context.Background(), msgs, taskID)
+	reply, u, err := c.chatWithTask(ctx, msgs, taskID)
 	if err != nil {
 		return "", 0, 0, err
 	}

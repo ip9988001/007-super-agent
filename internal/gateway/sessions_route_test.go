@@ -33,6 +33,10 @@ func (fakeSessions) SessionDetail(key string, n int) any {
 	return map[string]any{"brief": map[string]string{"key": key}, "rounds": []any{}, "n": n}
 }
 
+func (s fakeSessions) SessionDetailPage(key string, n, before int) any {
+	return s.SessionDetail(key, n)
+}
+
 // GET /sessions 返回列表；未注入时 404；不存在的 key 404。
 func TestSessionsRoutes(t *testing.T) {
 	g := New(nil, nil, func(Envelope) string { return "done" })

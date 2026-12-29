@@ -341,7 +341,7 @@ func (a *Agent) AnswerDirect(ctx context.Context, taskID, taskText, memSummary, 
 		}
 	}
 	tail := buildDirectTail(taskText, memSummary)
-	reply, tokensIn, tokensOut, err := a.callRound(taskID, prompt.DirectFrozen(), carryover, tail, "")
+	reply, tokensIn, tokensOut, err := a.callRound(ctx, taskID, prompt.DirectFrozen(), carryover, tail, "")
 	if err != nil {
 		return nil, err
 	}

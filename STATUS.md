@@ -11,6 +11,13 @@
   - `docs 提交（HEAD）` docs: L3 status and report（STATUS.md / L3-REPORT.md / README.md）
 - 最终验证环境：Windows Server（amd64）、Go 1.26.12 在 `C:\tools\go\bin`、Git 2.56.1 在 `C:\tools\PortableGit\cmd`、`GOFLAGS=-mod=readonly`
 
+## 阶段 26：v1.0.16-linux —— 与 Windows v1.0.16 对齐（2026-12-30）
+
+- **同步内容**：从 `007Agent-Win` v1.0.16（`3a21a18`）同步跨平台代码/测试/WebUI：WebUI 发送/停止按钮（`9ca07fe`）、会话历史跨翻新段显示 +「加载更早」（`8085ea1`）、`TIMEOUT_SEC` 生效 + LLM 瞬时错误重试 + DSML 参数区清理（`b05d62d`）。
+- **保留 Linux 专属资产**（不覆盖）：`install-linux.sh`、`deploy/*`、`install/gateway-watchdog.*`、`docs/line-b-*`、`tools/` 下 Linux 资产；`README.md` 为 Linux 版本；`CHANGELOG.md` 增加 `v1.0.16-linux` 段。
+- **验证**：`GOOS=linux GOARCH=amd64 go build ./...` 与 `go test ./...`（Windows 本机）通过；CI `ubuntu-latest + windows-latest` 见提交后结果。
+- **发布**：tag `v1.0.16-linux` → release 流水线产出 `007-super-agent-linux-amd64`、`.sha256`、`007-super-agent-linux-amd64-v1.0.16-linux.tar.gz`、`RELEASE-LINUX.txt`。
+
 ## 阶段 25：Linux 主线对齐 007Agent-Win v1.0.15（2026-12-29）
 
 背景：原版 `007-super-agent`（Linux 主线）停在 2026-12-16 的 `c0e8ec7`，之后 `007Agent-Win` 又迭代了 14 个版本（阶段 13→23：子智能体/协作群、工作区分组、双视图、环境自检/自动补装、关灯主题、状态圆点/欢迎页、工具配置箱、会话回复全文、工作区默认关闭）。本阶段把 Linux 主线对齐到 Win 版 v1.0.15。

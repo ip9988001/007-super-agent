@@ -15,16 +15,16 @@ import (
 
 // groupTaskRef 是 taskID → 协作群成员的映射（工具事件/文本事件落群用）。
 type groupTaskRef struct {
-	groupID string
+	groupID  string
 	memberID string
-	label   string
+	label    string
 }
 
 // activation 是一个进程内驻留的子智能体（resident）。
 type activation struct {
-	m    *Manager
-	mu   sync.Mutex
-	rec  TaskRecord
+	m   *Manager
+	mu  sync.Mutex
+	rec TaskRecord
 	// 运行时
 	running     bool
 	cancel      context.CancelFunc
@@ -985,6 +985,35 @@ func (m *Manager) Interrupt(senderID, targetID string) error {
 	act.mu.Unlock()
 	m.tryFinish(act)
 	return nil
+}
+
+// InterruptByRoot 取消 rootID（主任务或协作群 root）整棵树下「正在跑」的全部子智能体
+// 当前轮 —— WebUI「停止」主任务时一并停掉它派出去的子树。空闲的只做标记、不结算。
+// 返回被取消的 childID 列表。
+func (m *Manager) InterruptByRoot(rootID string) []string {
+	ids := []string{}
+	rootID = strings.TrimSpace(rootID)
+	if rootID == "" {
+		return ids
+	}
+	for _, rec := range m.store.Descendants(rootID) {
+		act := m.getAct(rec.ChildID)
+		if act == nil {
+			continue
+		}
+		act.mu.Lock()
+		running := act.running
+		cancel := act.cancel
+		if running && cancel != nil {
+			act.interrupted = true
+		}
+		act.mu.Unlock()
+		if running && cancel != nil {
+			cancel()
+			ids = append(ids, rec.ChildID)
+		}
+	}
+	return ids
 }
 
 // TakeSteer 被 Agent 在每个步边界调用：取走发往该任务的未投递 steer 消息

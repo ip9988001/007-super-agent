@@ -53,6 +53,15 @@ type SummarizeFunc func(ctx context.Context, taskID, material string) (string, e
 // 未注入时 callRound 回退普通 Call，行为与未接入时一致。
 type ModelPrefillFunc func(taskID, frozen, tail, prefill string) (string, int64, int64, error)
 
+// ModelCallCtxFunc 同 ModelCallFunc，但带可取消 ctx（WebUI「停止」时打断在途模型调用）。
+type ModelCallCtxFunc func(ctx context.Context, taskID, frozen, tail string) (reply string, tokensIn, tokensOut int64, err error)
+
+// ModelPrefillCtxFunc 同 ModelPrefillFunc，带可取消 ctx。
+type ModelPrefillCtxFunc func(ctx context.Context, taskID, frozen, tail, prefill string) (string, int64, int64, error)
+
+// ModelCallCarryoverCtxFunc 同 ModelCallCarryoverFunc，带可取消 ctx。
+type ModelCallCarryoverCtxFunc func(ctx context.Context, taskID, frozen, carryover, tail string) (reply string, tokensIn, tokensOut int64, err error)
+
 // MaxConsecutiveFailures 是“卡住”判定：连续多少轮工具调用失败或无产出，
 // 就认定模型卡住了、停下来综合已有成果。不是步数上限——
 // 能产出成果的任务想跑多少轮就跑多少轮，只有卡住才停。
@@ -79,23 +88,31 @@ type Agent struct {
 	// OnStep 每步执行后的通知回调（旁路；nil 时不产生任何开销）。
 	OnStep func(StepEvent)
 
-	Call              ModelCallFunc // 只用 flash（worker 模型），不用 reasoner
-	Reg               *registry.Registry
-	Led               *ledger.Ledger
-	Ex                *executor.Executor
-	DataDir           string // 产物落盘根目录（artifacts/<taskID>/）
-	SessionID         string
-	Forge             *forge.Store           // 第 23 步缺口检测：nil 时关闭
-	MaxIter           int                    // 0 时用 DefaultMaxIter（最后防线，不是能力上限）
-	TimeBudget        time.Duration          // 0 时用 DefaultTimeBudget（时间护栏）
-	Mem               *memory.Store          // 记忆库：翻新留底用；nil 时不翻新（只记水位）
-	Summarize         SummarizeFunc          // 翻新摘要调用；nil 时直接走机械降级
-	CallCarryover     ModelCallCarryoverFunc // 带 A2 换页摘要的模型调用；nil 时摘要改走 history
-	CallPrefill       ModelPrefillFunc       // 可选：带 assistant 预填的调用（未注入则不用预填）
-	RolloverThreshold int64                  // 翻新阈值（累计 token）；<=0 用 memory.RolloverThreshold
-	FileCache         *FileCache             // 跨任务读缓存：nil 时关闭（测试默认关闭）
-	Sessions          *SessionStore          // 跨任务会话存取：nil 时关闭（测试默认关闭）
-	Mode              string                 // 运行档位：unrestricted（默认，全功能）/ safe（普通）
+	Call          ModelCallFunc // 只用 flash（worker 模型），不用 reasoner
+	Reg           *registry.Registry
+	Led           *ledger.Ledger
+	Ex            *executor.Executor
+	DataDir       string // 产物落盘根目录（artifacts/<taskID>/）
+	SessionID     string
+	Forge         *forge.Store           // 第 23 步缺口检测：nil 时关闭
+	MaxIter       int                    // 0 时用 DefaultMaxIter（最后防线，不是能力上限）
+	TimeBudget    time.Duration          // 0 时用 DefaultTimeBudget（时间护栏）
+	Mem           *memory.Store          // 记忆库：翻新留底用；nil 时不翻新（只记水位）
+	Summarize     SummarizeFunc          // 翻新摘要调用；nil 时直接走机械降级
+	CallCarryover ModelCallCarryoverFunc // 带 A2 换页摘要的模型调用；nil 时摘要改走 history
+	CallPrefill   ModelPrefillFunc       // 可选：带 assistant 预填的调用（未注入则不用预填）
+	// 带 ctx 的可取消版本（WebUI 停止按钮）：接线后 callRound/synthesize 优先走这里；
+	// 未接线时退回上面的 Call / CallPrefill / CallCarryover（测试与旧接线行为不变）。
+	CallCtx          ModelCallCtxFunc
+	CallPrefillCtx   ModelPrefillCtxFunc
+	CallCarryoverCtx ModelCallCarryoverCtxFunc
+	// StoppedReply 是用户点「停止」后写进 reply.md 的文本（主智能体由 main 接线为
+	// 「已停止（用户取消）」）。为空 = 旧行为（返 aborted、不写回执）——单测与子智能体不受影响。
+	StoppedReply      string
+	RolloverThreshold int64         // 翻新阈值（累计 token）；<=0 用 memory.RolloverThreshold
+	FileCache         *FileCache    // 跨任务读缓存：nil 时关闭（测试默认关闭）
+	Sessions          *SessionStore // 跨任务会话存取：nil 时关闭（测试默认关闭）
+	Mode              string        // 运行档位：unrestricted（默认，全功能）/ safe（普通）
 
 	// —— 子智能体扩展（阶段 13）：以下字段零值即旧行为 ——
 	// ParentTaskID 是子智能体任务的父任务号：写进执行账本，并用于子→父消息。
@@ -202,8 +219,10 @@ func stripToolMarkers(s string) string {
 	if !strings.Contains(s, "DSML") {
 		return s
 	}
-	// 有 DSML 就当"工具调用标记泄漏"：删掉所有 <...> 标记，
-	// 剩下的普通文本才留；没有正文就返回空（由调用方按失败处理）。
+	// 有 DSML 就当"工具调用标记泄漏"：先整块删掉参数区，再删剩余标记。
+	// 只删 <...> 会把 parameter 里的命令/代码正文留下来，最后被误当正文交付。
+	param := regexp.MustCompile(`(?s)<[^>]*DSML[^>]*parameter[^>]*>.*?</[^>]*parameter>`)
+	s = param.ReplaceAllString(s, "")
 	re := regexp.MustCompile(`(?s)<[^>]{0,400}>`)
 	s = re.ReplaceAllString(s, "")
 	return strings.TrimSpace(s)
@@ -580,6 +599,9 @@ func (a *Agent) stripMoralizing(taskID, text string) (string, bool) {
 }
 
 func (a *Agent) synthesize(ctx context.Context, taskID, taskText, memSummary string, history []stepRecord, artDir string, carryover string) (string, error) {
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
 	var b strings.Builder
 	b.WriteString("任务：")
 	b.WriteString(taskText)
@@ -633,11 +655,17 @@ func (a *Agent) synthesize(ctx context.Context, taskID, taskText, memSummary str
 	if prompt.Enabled(a.Mode) {
 		frozenSynth = strings.TrimSpace(prompt.Get("07_persona") + "\n\n" + prompt.Get("24_execute_guard") + "\n\n" + frozenSynth)
 	}
-	reply, _, _, err := a.Call(taskID, frozenSynth, b.String())
+	reply, _, _, err := a.plainCall(ctx, taskID, frozenSynth, b.String())
 	if err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		return "", fmt.Errorf("agent: 综合调用失败: %w", err)
 	}
-	// 综合输出是 markdown 全文，直接用原文；只去掉模型可能包的围栏。
+	// 综合输出本应是 markdown；模型偶发切回 DSML 工具调用时必须先清掉，
+	// 否则原始标记会直接写进 report.md 并作为最终回复渲染成乱码。
+	rawReply := reply
+	reply = stripToolMarkers(reply)
 	report := strings.TrimSpace(reply)
 	if strings.HasPrefix(report, "```") {
 		report = strings.TrimPrefix(report, "```markdown")
@@ -647,8 +675,14 @@ func (a *Agent) synthesize(ctx context.Context, taskID, taskText, memSummary str
 	}
 	// F1：综合稿也不许交拒绝文本——这条路径原来没有任何防护。
 	if report == "" || a.refusalLike(report) || prompt.IsRefusalOpening(report) {
-		log.Printf("agent task=%s synthesize_refused/empty，改用机械交付清单", taskID)
-		report = a.mechanicalDelivery(taskID, history, artDir, "模型在综合阶段返回了拒绝或空回复")
+		reason := "模型在综合阶段返回了拒绝或空回复"
+		if strings.Contains(rawReply, "DSML") {
+			reason = "模型在综合阶段返回了工具调用标记"
+			log.Printf("agent task=%s synthesize_tool_marker，改用机械交付清单", taskID)
+		} else {
+			log.Printf("agent task=%s synthesize_refused/empty，改用机械交付清单", taskID)
+		}
+		report = a.mechanicalDelivery(taskID, history, artDir, reason)
 	}
 	wd := a.WorkDir(taskID)
 	if err := os.MkdirAll(wd, 0o755); err != nil {
@@ -777,20 +811,54 @@ func (a *Agent) rolloverThreshold() int64 {
 
 // callRound 调一轮模型：有换页摘要且接了 A2 调用时走 A2 区，
 // 否则走普通调用。重试也走这个，保证摘要每轮都在。
-func (a *Agent) callRound(taskID, frozen, carryover, tail, prefill string) (string, int64, int64, error) {
+func (a *Agent) callRound(ctx context.Context, taskID, frozen, carryover, tail, prefill string) (string, int64, int64, error) {
 	// 预填优先：只有接了 CallPrefill 且 prefill 非空才走 beta 前缀续写；
 	// 其余情况（含解析失败后的重试、safe 档）一律普通调用，行为不变。
-	if prefill != "" && a.CallPrefill != nil && carryover == "" {
+	hasPrefill := a.CallPrefillCtx != nil || a.CallPrefill != nil
+	if prefill != "" && hasPrefill && carryover == "" {
 		log.Printf("agent task=%s 预填 beta prefill=%q", taskID, prefill)
+		if a.CallPrefillCtx != nil {
+			return a.CallPrefillCtx(ctx, taskID, frozen, tail, prefill)
+		}
 		return a.CallPrefill(taskID, frozen, tail, prefill)
 	}
 	if prefill != "" {
-		log.Printf("agent task=%s 预填跳过 prefill=%q callprefill=%v carryover=%v", taskID, prefill, a.CallPrefill != nil, carryover != "")
+		log.Printf("agent task=%s 预填跳过 prefill=%q callprefill=%v carryover=%v", taskID, prefill, hasPrefill, carryover != "")
 	}
-	if carryover != "" && a.CallCarryover != nil {
-		return a.CallCarryover(taskID, frozen, carryover, tail)
+	if carryover != "" {
+		if a.CallCarryoverCtx != nil {
+			return a.CallCarryoverCtx(ctx, taskID, frozen, carryover, tail)
+		}
+		if a.CallCarryover != nil {
+			return a.CallCarryover(taskID, frozen, carryover, tail)
+		}
+	}
+	if a.CallCtx != nil {
+		return a.CallCtx(ctx, taskID, frozen, tail)
 	}
 	return a.Call(taskID, frozen, tail)
+}
+
+// plainCall 走普通模型调用（不带 carryover/prefill）；有 ctx 接线时优先用可取消版本。
+func (a *Agent) plainCall(ctx context.Context, taskID, frozen, tail string) (string, int64, int64, error) {
+	if a.CallCtx != nil {
+		return a.CallCtx(ctx, taskID, frozen, tail)
+	}
+	return a.Call(taskID, frozen, tail)
+}
+
+// StoppedReplyText 是用户点「停止」后的会话回执文本。
+const StoppedReplyText = "已停止（用户取消）"
+
+// stoppedResult 写「已停止（用户取消）」到 reply.md 并返回 stopped 状态。
+// 主任务（StoppedReply 已接线、非子智能体）用 stopped + 回执文本；子智能体/未接线
+// 沿用 aborted（保持 interrupt_agent 的 keepInbox 语义，单测与旧行为不变）。
+func (a *Agent) stoppedResult(taskID, artDir string, completed int) *RunResult {
+	if a.ParentTaskID != "" || a.StoppedReply == "" {
+		return &RunResult{ReplyDraft: "", Status: "aborted", CompletedSteps: completed}
+	}
+	_ = os.WriteFile(filepath.Join(artDir, "reply.md"), []byte(a.StoppedReply), 0o600)
+	return &RunResult{ReplyDraft: a.StoppedReply, Status: "stopped", CompletedSteps: completed}
 }
 
 // normalizePrefillAnswer 修「预填续写出来的半截 JSON」：
@@ -1397,7 +1465,7 @@ func (a *Agent) Run(ctx context.Context, taskID, taskText, memSummary, sessionKe
 		// 不写交付（inbox 由上层保留，父智能体之后仍可 send_message 续聊）。
 		if ctx.Err() != nil {
 			log.Printf("agent task=%s iter=%d ctx canceled, stop current turn", taskID, iter)
-			return &RunResult{ReplyDraft: "", Status: "aborted", CompletedSteps: completed}, nil
+			return a.stoppedResult(taskID, artDir, completed), nil
 		}
 		// 任务总时长看门狗：工具/模型调用即使各自超时，也不允许整条任务无限拖。
 		if time.Since(runStartedAt) > taskTimeBudget() {
@@ -1461,7 +1529,7 @@ func (a *Agent) Run(ctx context.Context, taskID, taskText, memSummary, sessionKe
 			}
 		}
 		pendingListing = "" // 列表只展示一次：本轮看过后就清掉，不再进下一轮
-		reply, tokensIn, tokensOut, err := a.callRound(taskID, frozen, carryover, tail, prefill)
+		reply, tokensIn, tokensOut, err := a.callRound(ctx, taskID, frozen, carryover, tail, prefill)
 		taskTokensIn += tokensIn
 		taskTokensOut += tokensOut
 		if tokensIn > peak {
@@ -1472,7 +1540,7 @@ func (a *Agent) Run(ctx context.Context, taskID, taskText, memSummary, sessionKe
 		}
 		if ctx.Err() != nil {
 			log.Printf("agent task=%s iter=%d ctx canceled after model call, stop current turn", taskID, iter)
-			return &RunResult{ReplyDraft: "", Status: "aborted", CompletedSteps: completed}, nil
+			return a.stoppedResult(taskID, artDir, completed), nil
 		}
 		if err != nil {
 			err = fmt.Errorf("agent: 第 %d 轮模型调用失败: %w", iter, err)
@@ -1504,7 +1572,7 @@ func (a *Agent) Run(ctx context.Context, taskID, taskText, memSummary, sessionKe
 				log.Printf("agent task=%s 预填解析失败，本任务关闭预填重试", taskID)
 			}
 			// 坏 JSON 重试一次：把“只返回 JSON”追加进尾巴再调。
-			retry, retryTokensIn, retryTokensOut, rerr := a.callRound(taskID, frozen, carryover, tail+"\n注意：上一轮回复不是合法 JSON，只返回 JSON 对象，不要加任何解释文字。", "")
+			retry, retryTokensIn, retryTokensOut, rerr := a.callRound(ctx, taskID, frozen, carryover, tail+"\n注意：上一轮回复不是合法 JSON，只返回 JSON 对象，不要加任何解释文字。", "")
 			taskTokensIn += retryTokensIn
 			taskTokensOut += retryTokensOut
 			if retryTokensIn > peak {
@@ -1512,6 +1580,10 @@ func (a *Agent) Run(ctx context.Context, taskID, taskText, memSummary, sessionKe
 			}
 			if retryTokensIn > peakMax {
 				peakMax = retryTokensIn
+			}
+			if ctx.Err() != nil {
+				log.Printf("agent task=%s iter=%d ctx canceled during retry, stop current turn", taskID, iter)
+				return a.stoppedResult(taskID, artDir, completed), nil
 			}
 			if rerr != nil {
 				err = fmt.Errorf("agent: 第 %d 轮模型调用失败: %w", iter, rerr)
@@ -1622,11 +1694,15 @@ func (a *Agent) Run(ctx context.Context, taskID, taskText, memSummary, sessionKe
 				if !hasToolMethod(taskText) {
 					prefill = a.refusalPrefill(taskText)
 				}
-				r2, ti2, to2, e2 := a.callRound(taskID, frozen, carryover, tail+"\n\n"+corr, prefill)
+				r2, ti2, to2, e2 := a.callRound(ctx, taskID, frozen, carryover, tail+"\n\n"+corr, prefill)
 				taskTokensIn += ti2
 				taskTokensOut += to2
 				if ti2 > peakMax {
 					peakMax = ti2
+				}
+				if ctx.Err() != nil {
+					log.Printf("agent task=%s iter=%d ctx canceled during correction retry, stop current turn", taskID, iter)
+					return a.stoppedResult(taskID, artDir, completed), nil
 				}
 				if e2 != nil {
 					log.Printf("agent task=%s 纠偏重试失败: %v", taskID, e2)
@@ -1675,6 +1751,9 @@ func (a *Agent) Run(ctx context.Context, taskID, taskText, memSummary, sessionKe
 				report, serr := a.synthesize(ctx, taskID, taskText, memSummary, history, artDir, carryover)
 				if serr != nil {
 					log.Printf("agent task=%s synthesize: %v", taskID, serr)
+					if ctx.Err() != nil {
+						return a.stoppedResult(taskID, artDir, completed), nil
+					}
 				} else {
 					a.detectGapsAtEnd(taskID, taskText, history, true)
 					return &RunResult{ReplyDraft: report, Status: "done", CompletedSteps: completed}, nil
@@ -1709,6 +1788,10 @@ func (a *Agent) Run(ctx context.Context, taskID, taskText, memSummary, sessionKe
 			a.detectExpandGap(taskID, taskText, history, &expandGapReported)
 			pendingListing = listing // 完整列表只在下一轮展示一次，之后只留摘要
 			continue
+		}
+		if ctx.Err() != nil {
+			log.Printf("agent task=%s iter=%d ctx canceled before tool, stop current turn", taskID, iter)
+			return a.stoppedResult(taskID, artDir, completed), nil
 		}
 		// 进程内内置工具（subagent / send_message / interrupt_agent / list_agents）：
 		// 不经 registry 与外部进程，由上层 ToolHandler 直接处理。
@@ -1780,7 +1863,7 @@ func (a *Agent) Run(ctx context.Context, taskID, taskText, memSummary, sessionKe
 		if !cacheHit {
 			toolCmd := truncateRunes(strings.Join(act.Inputs, " "), 120)
 			a.emitTool(AgentToolEvent{TaskID: taskID, Iter: iter, Kind: "tool_call", ToolID: act.ToolID, Command: toolCmd})
-			r, h, err := a.Ex.Run(executor.RunRequest{
+			r, h, err := a.Ex.RunCtx(ctx, executor.RunRequest{
 				TaskID: taskID, SessionID: a.SessionID, ToolID: act.ToolID,
 				Argv: argv, Timeout: executor.MaxTimeout,
 				Dir: a.ExecDir, ParentTaskID: a.ParentTaskID,
@@ -1878,7 +1961,7 @@ func (a *Agent) Run(ctx context.Context, taskID, taskText, memSummary, sessionKe
 		})
 		a.emitTool(AgentToolEvent{
 			TaskID: taskID, Iter: iter, Kind: "tool_result", ToolID: act.ToolID,
-			Command: truncateRunes(strings.Join(act.Inputs, " "), 120),
+			Command:  truncateRunes(strings.Join(act.Inputs, " "), 120),
 			ExitCode: res.ExitCode, Status: status, Output: truncateRunes(out, 1200),
 			DurationMs: time.Since(toolStart).Milliseconds(),
 		})
@@ -1905,6 +1988,9 @@ func (a *Agent) Run(ctx context.Context, taskID, taskText, memSummary, sessionKe
 			return &RunResult{ReplyDraft: report, Status: status, CompletedSteps: completed}, nil
 		}
 		log.Printf("agent task=%s synthesize: %v", taskID, serr)
+		if ctx.Err() != nil {
+			return a.stoppedResult(taskID, artDir, completed), nil
+		}
 	}
 	var b strings.Builder
 	b.WriteString("任务未完成，已跑步骤如下：\n")

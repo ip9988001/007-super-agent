@@ -221,7 +221,7 @@ func (d *daemon) tryDirect(env gateway.Envelope, cmdText string) (status string,
 	// 不注入记忆摘要：闲聊用不上（约省 500 token/条），且记忆库里有三号
 	// 时期的历史页，注进瘦身前缀容易把身份带偏。需要记忆的话（"上次…"）
 	// chatOnly 那一关就会把它送回主循环。
-	res, err := d.ag.AnswerDirect(context.Background(), env.TaskID, cmdText, "", env.SessionKey)
+	res, err := d.ag.AnswerDirect(env.Context(), env.TaskID, cmdText, "", env.SessionKey)
 	if err != nil {
 		log.Printf("task=%s direct_fallback reason=%v", env.TaskID, err)
 		return "", false
@@ -269,7 +269,7 @@ func (d *daemon) tryTier0(env gateway.Envelope, cmdText string) (toolID, status 
 		exitOK = []int{0, 1}
 		exitNote = "脚本语义：1 = 检出候选，属正常结果；2 = 用法错误；3 = 引擎异常"
 	}
-	res, err := d.ag.RunToolDirect(context.Background(), agent.DirectExec{
+	res, err := d.ag.RunToolDirect(env.Context(), agent.DirectExec{
 		TaskID: env.TaskID, ToolID: tid, Args: args,
 		TaskText: cmdText, Prefix: prefix,
 		Source: env.Source, SessionKey: env.SessionKey,
@@ -354,12 +354,23 @@ func (d *daemon) runAgent(env gateway.Envelope, memSummary *string) string {
 		}
 		return "shadow_agent"
 	}
-	res, err := d.ag.Run(context.Background(), env.TaskID, env.Text, *memSummary, env.SessionKey) // 第 3 步：SessionKey 由网关原样传入（wecom 带 key，Worker 信道为空走全新会话）
+	res, err := d.ag.Run(env.Context(), env.TaskID, env.Text, *memSummary, env.SessionKey) // 第 3 步：SessionKey 由网关原样传入（wecom 带 key，Worker 信道为空走全新会话）；ctx 由网关注入，WebUI「停止」可取消
 	if err != nil {
 		log.Printf("task=%s agent run: %v", env.TaskID, err)
 		return "agent_error"
 	}
 	log.Printf("task=%s agent status=%s steps=%d", env.TaskID, res.Status, res.CompletedSteps)
+	// 用户点了「停止」（ctx 被取消，agent 返回 stopped）：把本次任务的子智能体一并停掉。
+	if res.Status == "stopped" && d.sub != nil {
+		root := env.GroupID
+		if root == "" {
+			root = env.TaskID
+		}
+		stopped := d.sub.InterruptByRoot(root)
+		if len(stopped) > 0 {
+			log.Printf("task=%s user stop: interrupted %d subagent(s): %v", env.TaskID, len(stopped), stopped)
+		}
+	}
 	// 协作群聊：主智能体最终回复作为文本气泡广播（群 root = GroupID 或本次任务号）。
 	if d.sub != nil && res.ReplyDraft != "" {
 		root := env.GroupID
@@ -699,6 +710,12 @@ func runDaemon(ctx context.Context, shadowFlag bool, dataDirFlag, listenFlag str
 		// 预填接线（破甲 P2）：beta 前缀续写。是否真的预填由 agent.turnPrefill
 		// 按任务类型决定——只对话术/列表类任务预填，工具与代码任务一律跳过。
 		d.ag.CallPrefill = lc.CallTaskPrefill
+		// 可取消版本（WebUI「停止」）：ctx 一路传到 LLM HTTP 请求（CancelSession → cancel）。
+		d.ag.CallCtx = lc.CallTaskCtx
+		d.ag.CallPrefillCtx = lc.CallTaskPrefillCtx
+		d.ag.CallCarryoverCtx = lc.CallTaskCarryoverCtx
+		// WebUI「停止」：主智能体被用户取消后写「已停止（用户取消）」并返回 stopped。
+		d.ag.StoppedReply = agent.StoppedReplyText
 		// 第 23 步：缺口检测只写报告（本地写盘），影子模式也开。
 		d.ag.Forge = &forge.Store{DataDir: dataDir}
 		// 翻新接线（B1：300K + LLM 摘要 + 留底，任务内档位）：

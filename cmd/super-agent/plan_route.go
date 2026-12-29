@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"log"
 
 	"007-super-agent/internal/gateway"
@@ -13,7 +12,7 @@ func (d *daemon) answerPlan(env gateway.Envelope, cmdText string) (status string
 	if d.ag == nil {
 		return "", false
 	}
-	res, err := d.ag.AnswerPlan(context.Background(), env.TaskID, cmdText, "", env.SessionKey)
+	res, err := d.ag.AnswerPlan(env.Context(), env.TaskID, cmdText, "", env.SessionKey)
 	if err != nil {
 		log.Printf("task=%s plan_fallback reason=%v", env.TaskID, err)
 		return "", false

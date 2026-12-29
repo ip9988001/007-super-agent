@@ -133,7 +133,7 @@ func TestRunToolDirectSuccess(t *testing.T) {
 	a := newDirectTestAgent(t)
 	res, err := a.RunToolDirect(context.Background(), DirectExec{
 		TaskID: "d-ok", ToolID: "cap-code-rg",
-		Args:   []string{"--version"},
+		Args:     []string{"--version"},
 		TaskText: "/graph status .", Prefix: "/graph", Source: "wecom-aibot",
 	})
 	if err != nil {
